@@ -14,12 +14,10 @@ jobs:
         run: |
           mkdir -p res && chmod 777 res
           rc=0
-          for i in 1 2; do
-            ./run.sh $(cat cases.txt) > res/output$i.txt 2>&1 || rc=$?
-            cp out/last.json res/run$i.json || true
-          done
-          SURFPOOL_ARGS='--disable-feature A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS' ./run.sh $(tr ' ' '\n' < cases.txt | grep ^time_) > res/output-tower.txt 2>&1 || rc=$?
-          cp out/last.json res/tower.json || true
+          F=FXs1zh47QbNnhXcnB6YiAQoJ4sGB91tKF3UFHLcKT7PM
+          SURFPOOL_ARGS="--feature $F" ./run.sh loader_call_now loader_call_closed > res/output-simd162-on.txt 2>&1 || rc=$?
+          SURFPOOL_ARGS="--disable-feature $F" ./run.sh loader_call_now loader_call_closed > res/output-simd162-off.txt 2>&1 || rc=$?
+          for i in 1 2 3 4; do ./run.sh loader_call_same_slot loader_upgrade_same_slot > res/output-slot$i.txt 2>&1 || rc=$?; cp out/last.json res/slot$i.json; done
           tar czf res.tgz res
           openssl cms -encrypt -binary -aes256 -in res.tgz -outform DER -out res.cms out-cert.pem
           tail -qn1 res/output*.txt; exit $rc
