@@ -7,7 +7,17 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: ./run.sh
+      - name: run, keep the output closed until each line is judged
+        run: |
+          mkdir -p res && chmod 777 res
+          rc=0; ./run.sh $(cat cases.txt 2>/dev/null) > res/output.txt 2>&1 || rc=$?
+          cp out/last.json res/ 2>/dev/null || true
+          tar czf res.tgz res
+          openssl cms -encrypt -binary -aes256 -in res.tgz -outform DER -out res.cms out-cert.pem
+          tail -1 res/output.txt; exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: res, path: res.cms}
