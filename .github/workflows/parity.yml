@@ -14,10 +14,15 @@ jobs:
         run: |
           mkdir -p res && chmod 777 res
           rc=0
-          F=FXs1zh47QbNnhXcnB6YiAQoJ4sGB91tKF3UFHLcKT7PM
-          SURFPOOL_ARGS="--feature $F" ./run.sh loader_call_now loader_call_closed > res/output-simd162-on.txt 2>&1 || rc=$?
-          SURFPOOL_ARGS="--disable-feature $F" ./run.sh loader_call_now loader_call_closed > res/output-simd162-off.txt 2>&1 || rc=$?
-          for i in 1 2 3 4; do ./run.sh loader_call_same_slot loader_upgrade_same_slot > res/output-slot$i.txt 2>&1 || rc=$?; cp out/last.json res/slot$i.json; done
+          # only here: print what must be new in every run
+          sed -i "s/^    v = rpc('surfpool', 'getVersion')\['result'\]$/    print('fresh', time.time_ns(), [(x, rpc(x, 'getGenesisHash'), rpc(x, 'getLatestBlockhash')['result']['value']['blockhash']) for x in SIDES], flush=True)\n&/" parity.py
+          grep -c "print('fresh'" parity.py
+          for i in 1 2 3 4; do
+            rm -f out/last.json
+            AT=$((i % 2 ? 8 : 1)); sed -i "s/'AT_ONCE', [0-9]*/'AT_ONCE', $AT/" parity.py
+            ./run.sh loader_call_same_slot loader_upgrade_same_slot loader_call_immediate loader_upgrade_immediate > res/output-slot$i.txt 2>&1 || rc=$?
+            cp out/last.json res/slot$i.json
+          done
           tar czf res.tgz res
           openssl cms -encrypt -binary -aes256 -in res.tgz -outform DER -out res.cms out-cert.pem
           tail -qn1 res/output*.txt; exit $rc
