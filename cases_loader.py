@@ -30,40 +30,69 @@ def account(s, address, observe=False):
     return r['result']['value']
 
 
-def loader_elf(marker):
-    """A complete ELF64 shared object, little endian, with one sBPF v0 function."""
-    # The first two bytes of a word on the stack hold the marker.
+def loader_elf(marker, version=3):
+    """Build a pair of return-data programs for each Agave 4.3.2 ISA."""
+    if version not in range(4) or marker not in (b'v1', b'v2'):
+        raise ValueError((version, marker))
     # One 8-byte instruction: opcode, src:dst nibbles, signed offset, immediate.
     def ins(op, regs=0, offset=0, imm=0):
         return struct.pack('<BBhI', op, regs, offset, imm)
 
-    text = (ins(0xbf, 0xa1) +                        # r1 = r10 (frame pointer)
-            ins(0x07, 1, imm=0xfffffff8) +           # r1 -= 8
-            ins(0x62, 1, imm=int.from_bytes(marker, 'little')) +  # *(u32 *)r1
-            ins(0xb7, 2, imm=len(marker)) +          # r2 = byte count
-            ins(0x85, imm=0xffffffff) +             # sol_set_return_data(r1, r2)
-            ins(0xb7, 0) + ins(0x95))                # return success
-
-    # v0 treats ordinary call immediates as relative branches. A -1 placeholder
-    # and R_BPF_64_32 tell the loader to resolve symbol 1 at the call instead.
-    names = b'\0.text\0.dynstr\0.dynsym\0.rel.dyn\0.dynamic\0.shstrtab\0'
-    strings = b'\0sol_set_return_data\0'
-    symbols = bytes(24) + struct.pack('<IBBHQQ', 1, 0x10, 0, 0, 0, 0)
-    code = 64 + 2 * 56
-    reloc = struct.pack('<QQ', code + 4 * 8, (1 << 32) | 10)
-    # Build the payload in file order. v0 uses file offsets as virtual addresses.
-    image = bytearray(code)
+    ident = b'\x7fELF\x02\x01\x01'.ljust(16, b'\0')
+    image = bytearray(64 + 2 * 56)
     sections = [bytes(64)]  # reserved section 0
+    names = bytearray(b'\0')
 
-    def add(name, kind, flags, data, link=0, entry=0, info=0):
+    def add(name, kind, flags, data, link=0, entry=0, info=0, addr=None):
         offset = len(image)
-        sections.append(struct.pack('<IIQQQQIIQQ', names.index(name), kind, flags,
-                                    offset if flags else 0, offset, len(data),
-                                    link, info, 8, entry))
+        if addr is None:
+            addr = offset if flags else 0
+        index = len(names)
+        names.extend(name + b'\0')
+        sections.append(struct.pack('<IIQQQQIIQQ', index, kind, flags, addr,
+                                    offset, len(data), link, info, 8, entry))
         image.extend(data)
         image.extend(bytes(-len(image) % 8))
         return offset
 
+    def segment(kind, flags, offset, size, addr):
+        return struct.pack('<IIQQQQQQ', kind, flags, offset, addr, addr, size, size, 8)
+
+    def finish(entry, headers):
+        # Include .shstrtab's own name before measuring its size.
+        add(b'.shstrtab', 3, 0, names + b'.shstrtab\0')
+        image[:64] = struct.pack('<16sHHIQQQIHHHHHH', ident, 3, 247, 1, entry, 64,
+                                 len(image), version, 64, 56, 2, 64, len(sections), len(sections)-1)
+        image[64:176] = headers
+        return bytes(image) + b''.join(sections)
+
+    if version == 3:
+        # SIMD-0189: consecutive PT_LOAD segments at 0 (PF_R) and 2^32 (PF_X).
+        # Use a nonzero pointer into rodata. SIMD-0178 resolves CALL_IMM with
+        # src=0 by Murmur3-32("sol_set_return_data", seed=0), no relocation.
+        entry = 1 << 32
+        rodata = bytes(8) + marker.ljust(8, b'\0')
+        text = (ins(0xb7, 1, imm=8) + ins(0xb7, 2, imm=len(marker)) +
+                ins(0x85, imm=0xa226d3eb) + ins(0xb7, 0) + ins(0x95))
+        ro = add(b'.rodata', 1, 2, rodata, addr=0)
+        code = add(b'.text', 1, 6, text, addr=entry)
+        # e_entry determines PC. Also support loaders with section labels enabled.
+        add(b'.strtab', 3, 0, b'\0entrypoint\0')
+        symbols = bytes(24) + struct.pack('<IBBHQQ', 1, 0x12, 0, 2, entry, len(text))
+        add(b'.symtab', 2, 0, symbols, 3, 24, 1)
+        return finish(entry, segment(1, 4, ro, len(rodata), 0) +
+                      segment(1, 1, code, len(text), entry))
+
+    # V0..V2 use file offsets as addresses and a relocated call. Only V2
+    # moves the 32-bit immediate store to the ALU64_STORE instruction class.
+    text = (ins(0xbf, 0xa1) + ins(0x07, 1, imm=0xfffffff8) +  # r1 = r10 - 8
+            ins(0x87 if version == 2 else 0x62, 1, imm=int.from_bytes(marker, 'little')) +
+            ins(0xb7, 2, imm=len(marker)) + ins(0x85, imm=0xffffffff) +
+            ins(0xb7, 0) + ins(0x95))
+    strings = b'\0sol_set_return_data\0'
+    symbols = bytes(24) + struct.pack('<IBBHQQ', 1, 0x10, 0, 0, 0, 0)
+    code = len(image)
+    reloc = struct.pack('<QQ', code + 4 * 8, (1 << 32) | 10)  # R_BPF_64_32
     add(b'.text', 1, 6, text)                       # 1 PROGBITS, alloc + exec
     st = add(b'.dynstr', 3, 2, strings)              # 2 STRTAB
     sy = add(b'.dynsym', 11, 2, symbols, 2, 24, 1)  # 3 DYNSYM -> 2
@@ -73,21 +102,11 @@ def loader_elf(marker):
             (17, re), (18, len(reloc)), (19, 16), (0, 0)]
     dynamic = b''.join(struct.pack('<QQ', *pair) for pair in tags)
     dy = add(b'.dynamic', 6, 3, dynamic, 2, 16)     # 5 DYNAMIC -> 2
-    add(b'.shstrtab', 3, 0, names)                  # 6 section names
-    ident = b'\x7fELF\x02\x01\x01'.ljust(16, b'\0')
-    image[:64] = struct.pack('<16sHHIQQQIHHHHHH', ident, 3, 247, 1,  # ET_DYN, EM_BPF
-                             code, 64, len(image), 0,               # entry, phoff, shoff, v0
-                             64, 56, 2, 64, len(sections), 6)
-
-    def segment(kind, flags, offset, size):
-        return struct.pack('<IIQQQQQQ', kind, flags, offset, offset, offset, size, size, 8)
-    image[64:code] = (segment(1, 5, code, len(text)) +   # PT_LOAD, read/execute
-                      segment(2, 6, dy, len(dynamic)))   # PT_DYNAMIC
-    return bytes(image) + b''.join(sections)
+    return finish(code, segment(1, 5, code, len(text), code) +
+                  segment(2, 6, dy, len(dynamic), dy))
 
 
-LOADER_V1 = loader_elf(b'v1')
-LOADER_V2 = loader_elf(b'v2')
+LOADER_IMAGES = {v: (loader_elf(b'v1', v), loader_elf(b'v2', v)) for v in range(4)}
 
 
 def loader_write(buf, authority, offset, data):
@@ -113,7 +132,10 @@ def loader_b58(data):
 
 
 class Loader:
-    def __init__(self, s, me):
+    version = None  # selected once for both sides before starting the worker pool
+
+    def __init__(self, s, me, suffix=''):
+        self.suffix = suffix
         self.s, self.me, self.payer = s, me, me.pubkey()
         self.program = self.key('test-program')
         self.p = self.program.pubkey()
@@ -122,7 +144,7 @@ class Loader:
         self.deployed = None
 
     def key(self, role):
-        return key(f'loader/{self.payer}/{role}')
+        return key(f'loader/{self.payer}/{role}{self.suffix}')
 
     def buffer(self, data=None, tail=0):
         b = self.key('first' if self.buf is None else 'second')
@@ -143,7 +165,11 @@ class Loader:
                   M(SYS, False, False), M(self.payer, True, False)])
 
     def ready(self, live=True, bad=False, tail=0):
-        self.buffer(b'not an ELF' if bad else LOADER_V1, tail)
+        if not bad:
+            if self.version is None:
+                raise RuntimeError('loader_versions: no common confirmed sBPF deployment')
+            self.v1, self.v2 = LOADER_IMAGES[self.version]
+        self.buffer(b'not an ELF' if bad else self.v1, tail)
         # Pre-create Program so even a same-transaction call references an existing account.
         ixs = [create(self.payer, self.p, 2_000_000, 36, LOADER)]
         if live:
@@ -153,6 +179,9 @@ class Loader:
             self.deployed = slot
             wait_slot(self.s, slot + 1)
         return self
+
+    def replacement(self):
+        return self.buffer(self.v2)
 
     def call(self):
         return I(self.p, b'parity', [])
@@ -219,11 +248,80 @@ class Loader:
         return self.s.sign(list(ixs), [self.me] + ([signer] if signer else [])), {'also': self.observe, 'rent': amounts}
 
 
+def probe_deployment(s, me, version, image):
+    # A fresh Program and Buffer per candidate. Expected loader rejections are
+    # observations, not failed setup. A signature alone does not prove deployment.
+    l = Loader(s, me, f'/v{version}').buffer(image)
+    create_program = create(l.payer, l.p, 2_000_000, 36, LOADER)
+    tx = s.sign([create_program, l.deploy()], [me, l.program])
+    sent = rpc(s.name, 'sendTransaction', [enc(tx), {'encoding': 'base64', 'preflightCommitment': 'confirmed'}])
+    if 'error' in sent:
+        error = sent['error']
+        data = error.get('data') or {}
+        # Compare the structured error and logs once (NOTES #4).
+        if isinstance(data, dict) and data.get('err') is not None:
+            return {'deployed': False, 'code': error['code'], 'err': data['err'], 'logs': data.get('logs')}
+        return {'deployed': False, 'rpcError': error}
+    if sent.get('result') != str(tx.signatures[0]):
+        raise RuntimeError('unexpected deployment signature')
+    status = s.wait(sent['result'])
+    if not status:
+        raise TimeoutError('deployment did not confirm')
+    if status['err'] is not None:
+        return {'deployed': False, 'executionError': status['err']}
+    program = account(s, l.p)
+    data = account(s, l.pd)
+    executable = bool(program and program['executable'])
+    matches = bool(data and base64.b64decode(data['data'][0])[45:] == image)
+    return {'deployed': executable and matches, 'executable': executable, 'imageMatches': matches}
+
+
 @case
+def loader_versions(s, me):
+    """Compare deployment of sBPF v0 through v3 and select the highest common version"""
+    results = {}
+    for version, (image, _) in LOADER_IMAGES.items():
+        try:
+            result = probe_deployment(s, me, version, image)
+        except Exception as exc:
+            result = {'deployed': False, 'setupError': f'{type(exc).__name__}: {exc}'}
+        results[f'v{version}'] = result
+    return results
+
+
+def select_loader_version(results):
+    accepted = {side: [v for v in LOADER_IMAGES if result.get(f'v{v}', {}).get('deployed')]
+                for side, result in results.items()}
+    common = [v for v in LOADER_IMAGES if all(v in accepted[side] for side in SIDES)]
+    Loader.version = max(common, default=None)
+    summary = ', '.join(f'{side} {versions}' for side, versions in accepted.items())
+    if Loader.version is None:
+        reason = f'no common confirmed sBPF deployment ({summary})'
+        for result in results.values():
+            result.setdefault('broke', reason)
+        print('loader_versions:', reason, flush=True)
+        for side, result in results.items():
+            for name, detail in result.items():
+                if name != 'broke' and not detail['deployed']:
+                    print(f'    {side} {name}: {json.dumps(detail)[:600]}', flush=True)
+    else:
+        print(f'loader_versions: {summary}, selected v{Loader.version}', flush=True)
+
+
+loader_versions.select = select_loader_version
+loader_versions.probe = loader_versions
+
+
+def loader_case(fn):
+    fn.probe = loader_versions
+    return case(fn)
+
+
+@loader_case
 def loader_write_end(s, me):
     """Write the last 512 bytes exactly to the buffer boundary and deploy"""
     l = Loader(s, me).ready(live=False, tail=512)
-    return l.finish(loader_write(l.buf, l.payer, l.size-512, LOADER_V1[-512:]), l.deploy())
+    return l.finish(loader_write(l.buf, l.payer, l.size-512, l.v1[-512:]), l.deploy())
 @case
 def loader_write_short(s, me):
     """The buffer is one byte too small for the write"""
@@ -240,7 +338,7 @@ def loader_bad_elf(s, me):
     """Deploy a buffer that contains no ELF"""
     l = Loader(s, me).ready(live=False, bad=True)
     return l.finish(l.deploy())
-@case
+@loader_case
 def loader_call_now(s, me):
     """Deploy and invoke the new program in the same transaction"""
     l = Loader(s, me).ready(live=False)
@@ -264,7 +362,7 @@ def loader_follow(s, me, upgrade, later):
     # the call or preflighting against a confirmed bank would miss the open slot.
     l = Loader(s, me).ready(live=upgrade)
     if upgrade:
-        l.buffer(LOADER_V2)
+        l.replacement()
     change = s.sign([l.upgrade() if upgrade else l.deploy()], [me])
     call = s.sign([l.call()], [me], blockhash=change.message.recent_blockhash)
     parent = str(change.signatures[0])
@@ -320,26 +418,26 @@ def compare_calls(a, b):
     return diff(a, b)
 
 
-@case
+@loader_case
 def loader_call_immediate(s, me):
     """Send a separate call as soon as deployment is processed"""
     return loader_follow(s, me, False, False)
-@case
+@loader_case
 def loader_call_later(s, me):
     """Call v1 targeting the slot after deployment"""
     return loader_follow(s, me, False, True)
-@case
+@loader_case
 def loader_upgrade_immediate(s, me):
     """Send a separate call as soon as the upgrade is processed"""
     return loader_follow(s, me, True, False)
-@case
+@loader_case
 def loader_upgrade_later(s, me):
     """Call v2 targeting the slot after upgrade"""
     return loader_follow(s, me, True, True)
-@case
+@loader_case
 def loader_upgrade_now(s, me):
     """Upgrade to v2 and invoke in the same transaction"""
-    l = Loader(s, me).ready().buffer(LOADER_V2)
+    l = Loader(s, me).ready().replacement()
     return l.finish(l.upgrade(), l.call())
 
 
@@ -347,58 +445,60 @@ for probe in (loader_call_immediate, loader_call_later, loader_upgrade_immediate
     probe.compare = compare_calls
 
 
-@case
+@loader_case
 def loader_extend(s, me):
-    """The upgrade authority extends ProgramData by 10 KiB"""
+    """Try the checked 10 KiB extension with the upgrade authority"""
     l = Loader(s, me).ready()
     return l.finish(l.extend())
-@case
+@loader_case
 def loader_extend_now(s, me):
     """Extend ProgramData in the very transaction that deployed it"""
     l = Loader(s, me).ready(live=False)
-    return l.finish(l.deploy(), l.extend())
-@case
+    # The 4.3.2 loader dispatches ExtendProgram (6). Use its supported
+    # instruction so the slot check runs even without ExtendProgramChecked.
+    return l.finish(l.deploy(), l.extend(checked=False))
+@loader_case
 def loader_extend_legacy(s, me):
     """Use the original unchecked ExtendProgram instruction"""
     l = Loader(s, me).ready()
     return l.finish(l.extend(checked=False))
-@case
+@loader_case
 def loader_upgrade(s, me):
     """Upgrade v1 to v2 from a fresh buffer"""
-    l = Loader(s, me).ready().buffer(LOADER_V2)
+    l = Loader(s, me).ready().replacement()
     return l.finish(l.upgrade())
-@case
+@loader_case
 def loader_upgrade_wrong_buffer(s, me):
     """The new buffer has been handed to a different authority"""
-    l = Loader(s, me).ready().buffer(LOADER_V2)
+    l = Loader(s, me).ready().replacement()
     change = I(LOADER, u32(4), [M(l.buf, False, True), M(l.payer, True, False), M(l.key('owner').pubkey(), False, False)])
     setup_tx(s, s.sign([change], [me]))
     return l.finish(l.upgrade())
-@case
+@loader_case
 def loader_upgrade_frozen(s, me):
     """Try to upgrade after permanently removing the upgrade authority"""
-    l = Loader(s, me).ready().buffer(LOADER_V2)
+    l = Loader(s, me).ready().replacement()
     freeze = I(LOADER, u32(4), [M(l.pd, False, True), M(l.payer, True, False)])
     setup_tx(s, s.sign([freeze], [me]))
     return l.finish(l.upgrade())
-@case
+@loader_case
 def loader_close(s, me):
     """Close ProgramData and return its lamports to the payer"""
     l = Loader(s, me).ready()
     return l.finish(l.close(l.payer))
-@case
+@loader_case
 def loader_close_wrong(s, me):
     """An unrelated signer tries to close ProgramData"""
     l = Loader(s, me).ready()
     other = l.key('closer')
     return l.finish(l.close(other.pubkey()), signer=other)
-@case
+@loader_case
 def loader_call_closed(s, me):
     """Call a program after its ProgramData was closed"""
     l = Loader(s, me).ready().closed()
     return l.finish(l.call())
-@case
+@loader_case
 def loader_redeploy(s, me):
     """Try to deploy a new buffer at the closed program's original address"""
-    l = Loader(s, me).ready().closed().buffer(LOADER_V2)
+    l = Loader(s, me).ready().closed().replacement()
     return l.finish(l.deploy())

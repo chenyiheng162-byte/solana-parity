@@ -9,7 +9,7 @@ run (slots, blockhashes, signatures) is replaced before the comparison. Needs no
   parity.py --all           also show what was found before
   parity.py --json FILE     also write everything that was compared
 """
-import base64, json, os, re, struct, subprocess, sys, tempfile, time, urllib.request
+import base64, json, os, re, shlex, struct, subprocess, sys, tempfile, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from hashlib import sha256
@@ -91,7 +91,8 @@ def start():
         proc.kill()
         raise SystemExit(side + ' did not start')
 
-    surfpool = run('surfpool', os.environ.get('SURFPOOL', 'surfpool'), 'start', '--offline', '--no-tui', '--no-studio', '--no-deploy', '-p', '28899', '-w', '28900', '--tpu-quic-port', '0', '--log-level', 'none')
+    surfpool = run('surfpool', os.environ.get('SURFPOOL', 'surfpool'), 'start', '--offline', '--no-tui', '--no-studio', '--no-deploy', '-p', '28899', '-w', '28900', '--tpu-quic-port', '0', '--log-level', 'none',
+                   *shlex.split(os.environ.get('SURFPOOL_ARGS', '')))
     try:
         agave = run('agave', os.environ.get('AGAVE', 'solana-test-validator'), '-r', '-q', '--ledger', home + '/ledger', '--rpc-port', '18899', '--faucet-port', '19900', '--gossip-port', '18001', '--dynamic-port-range', '18002-18040', '--bind-address', '127.0.0.1', *programs(home))
     except SystemExit:
@@ -269,7 +270,10 @@ def main():
     print('agave', rpc('agave', 'getVersion')['result']['solana-core'], '| surfpool', v['surfnet-version'], 'with solana', v['solana-core'], flush=True)
     everything, bad, new = {}, 0, 0
     try:
+        prepared = {}
         def both(name):
+            if name in prepared:
+                return prepared[name]
             got = {}
             for side in SIDES:
                 try:
@@ -277,6 +281,13 @@ def main():
                 except Exception as e:
                     got[side] = {'broke': f'{type(e).__name__}: {e}'}
             return got
+
+        # Run shared prerequisites once, before even a single named case starts.
+        for name in wanted:
+            probe = getattr(CASES[name], 'probe', None)
+            if probe and probe.__name__ not in prepared:
+                prepared[probe.__name__] = both(probe.__name__)
+                probe.select(prepared[probe.__name__])
 
         with ThreadPoolExecutor(int(os.environ.get('AT_ONCE', 8))) as pool:
             for name, got in zip(wanted, pool.map(both, wanted)):

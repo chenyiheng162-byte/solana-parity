@@ -13,11 +13,16 @@ jobs:
       - name: run, keep the output closed until each line is judged
         run: |
           mkdir -p res && chmod 777 res
-          rc=0; ./run.sh $(cat cases.txt 2>/dev/null) > res/output.txt 2>&1 || rc=$?
-          cp out/last.json res/ 2>/dev/null || true
+          rc=0
+          for i in 1 2; do
+            ./run.sh $(cat cases.txt) > res/output$i.txt 2>&1 || rc=$?
+            cp out/last.json res/run$i.json || true
+          done
+          SURFPOOL_ARGS='--disable-feature A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS' ./run.sh $(tr ' ' '\n' < cases.txt | grep ^time_) > res/output-tower.txt 2>&1 || rc=$?
+          cp out/last.json res/tower.json || true
           tar czf res.tgz res
           openssl cms -encrypt -binary -aes256 -in res.tgz -outform DER -out res.cms out-cert.pem
-          tail -1 res/output.txt; exit $rc
+          tail -qn1 res/output*.txt; exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: res, path: res.cms}

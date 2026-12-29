@@ -9,4 +9,4 @@ cases=()
 for file in cases_loader.py cases_time.py; do
     if [[ -f "$file" ]]; then cases+=(-v "$PWD/$file:/p/$file:ro"); fi
 done
-exec docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges --security-opt "seccomp=$PWD/seccomp.json" --ulimit memlock=-1 --ulimit nofile=1000000:1000000 -v "$PWD/parity.py:/p/parity.py:ro" -v "$PWD/cases.py:/p/cases.py:ro" "${cases[@]}" -v "$PWD/out:/out" solana-parity:1 python3 -u /p/parity.py --json /out/last.json "$@"
+exec docker run --rm --init --network none -e SURFPOOL_ARGS --cap-drop ALL --security-opt no-new-privileges --security-opt "seccomp=$PWD/seccomp.json" --ulimit memlock=-1 --ulimit nofile=1000000:1000000 -v "$PWD/parity.py:/p/parity.py:ro" -v "$PWD/cases.py:/p/cases.py:ro" "${cases[@]}" -v "$PWD/out:/out" solana-parity:1 python3 -u /p/parity.py --json /out/last.json "$@"

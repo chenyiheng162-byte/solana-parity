@@ -40,28 +40,25 @@ def valid(s, bh, **config):
     return rpc(s.name, 'isBlockhashValid', [str(bh), {'commitment': 'confirmed', **config}])
 
 
-def status_read(s, tx, history=False, original=None, delayed=False):
+def status_read(s, tx, history=False, original=None, finality=False):
     r = rpc(s.name, 'getSignatureStatuses', [[str(tx.signatures[0])], {'searchTransactionHistory': history}])
     if 'result' in r:
         for item in r['result']['value']:
             if item:
                 if original is not None:
                     item['originalSlot'] = item['slot'] == original
-                # The numeric count advances every block. Null means rooted.
-                if 'confirmations' in item:
-                    count = item.pop('confirmations')
-                    if not delayed:
-                        item['confirmations'] = None if count is None else 'count'
-                # Only a replay sampled after the four-second observation window
-                # can legitimately cross the original transaction's root while waiting.
-                if delayed and item.get('confirmationStatus') in ('confirmed', 'finalized'):
+                # Report the same finalization-depth difference only in the dedicated probes.
+                if not finality and item.get('confirmationStatus') in ('confirmed', 'finalized'):
                     item['confirmationStatus'] = 'confirmed or better'
+                    item.pop('confirmations', None)
+                elif item.get('confirmations') is not None:
+                    item['confirmations'] = 'count'
     return r
 
 
-def timed(tx, before=None, after=None, delayed=False, **opts):
+def timed(tx, before=None, after=None, finality=False, **opts):
     def observe(s, tx, out):
-        extra = {**(before or {}), 'history': status_read(s, tx, True, delayed=delayed),
+        extra = {**(before or {}), 'history': status_read(s, tx, True, finality=finality),
                  **(after(s, tx) if after else {})}
         # Only minContextSlot failures contain an absolute contextSlot outside context.
         for reply in [*out.values(), *extra.values()]:
@@ -157,8 +154,8 @@ class TimeNonce:
                 data = base64.b64decode(v.pop('data')[0])
                 v.update(state=(data[:40] + data[72:]).hex(), changed=data[40:72] != prior[40:72],
                          matchesOriginal=data[40:72] == bytes(self.bh))
-            return {'nonce': v, 'recent': status_read(s, tx, original=original, delayed=original is not None)}
-        return timed(tx, {'validAsBlockhash': valid(self.s, self.bh)}, observe, delayed=original is not None, never_lands=reject)
+            return {'nonce': v, 'recent': status_read(s, tx, original=original)}
+        return timed(tx, {'validAsBlockhash': valid(self.s, self.bh)}, observe, never_lands=reject)
 
 
 @case
@@ -206,11 +203,11 @@ def time_payment_again(s, me):
     tx = s.sign([transfer(me.pubkey(), dest, 5_000_000)], [me])
     slot = setup_tx(s, tx)
     def observe(s, tx):
-        return {'recent': status_read(s, tx, original=slot, delayed=True),
+        return {'recent': status_read(s, tx, original=slot),
                 'balance': rpc(s.name, 'getBalance', [str(dest), {'commitment': 'confirmed'}])}
     # sent_twice already covers duplicate simulation (NOTES #1).
     return timed(tx, {'first': status_read(s, tx, original=slot)}, observe,
-                 delayed=True, no_simulation=True, never_lands=True, send_config={'maxRetries': 0})
+                 no_simulation=True, never_lands=True, send_config={'maxRetries': 0})
 
 
 def context_case(s, me, future):
@@ -243,7 +240,7 @@ def commitment_case(s, me, level, source):
         root = rpc(s.name, 'getSlot', [{'commitment': level}])['result']
         before['rootReachedHash'] = root >= info['context']['slot']
         before['hashSlotGap'] = slot_gap(info['context']['slot'], root)
-    return timed(tx, before, simulation={'commitment': level}, send_config={'preflightCommitment': level})
+    return timed(tx, before, finality=source != level, simulation={'commitment': level}, send_config={'preflightCommitment': level})
 
 
 @case
@@ -301,8 +298,8 @@ def time_finalized_status(s, me):
     """What commitment does getSignatureStatuses actually report for a fresh transfer?"""
     tx, slot, _ = fresh_payment(s, me)
     # This RPC has no commitment parameter. Compare both sources with the actual root.
-    return {'recent': status_read(s, tx, original=slot),
-            'history': status_read(s, tx, history=True, original=slot),
+    return {'recent': status_read(s, tx, original=slot, finality=True),
+            'history': status_read(s, tx, history=True, original=slot, finality=True),
             'rootReachedPayment': rpc(s.name, 'getSlot', [{'commitment': 'finalized'}])['result'] >= slot}
 
 
