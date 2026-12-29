@@ -176,6 +176,8 @@ def tidy(x, names, rent):
     """What has to be different is no difference."""
     if isinstance(x, dict):
         x = dict(x)
+        if type(x.get('contextSlot')) is int:
+            x['contextSlot'] = '<slot>'
         # Programs hold different amounts on both sides, so what counts is how a balance changed.
         if isinstance(x.get('preBalances'), list) and isinstance(x.get('postBalances'), list):
             x['balanceChanges'] = [b - a for a, b in zip(x.pop('preBalances'), x.pop('postBalances'))]
@@ -185,6 +187,8 @@ def tidy(x, names, rent):
     if isinstance(x, list):
         return [tidy(v, names, rent) for v in x]
     if isinstance(x, str):
+        if x in rent:  # Exact encoded instructions containing a known rent amount.
+            return rent[x]
         for a, b in names.items():
             x = x.replace(a, b)
     return x
@@ -202,12 +206,18 @@ def ask(side, name):
     raw = enc(tx) if isinstance(tx, T) else tx
     names = {str(tx.message.recent_blockhash): '<blockhash>', str(tx.signatures[0]): '<signature>'} if isinstance(tx, T) else {}
     if not opts.get('no_simulation'):
-        out['simulate'] = rpc(side, 'simulateTransaction', [raw, {'encoding': 'base64', 'commitment': 'confirmed', 'sigVerify': opts.get('verify', False), 'replaceRecentBlockhash': opts.get('replace', False), 'innerInstructions': True}])
-    out['preflight'] = rpc(side, 'sendTransaction', [raw, {'encoding': 'base64', 'preflightCommitment': 'confirmed'}])
+        simulation = {'encoding': 'base64', 'commitment': 'confirmed', 'sigVerify': opts.get('verify', False),
+                      'replaceRecentBlockhash': opts.get('replace', False), 'innerInstructions': True,
+                      **opts.get('simulation', {})}
+        out['simulate'] = rpc(side, 'simulateTransaction', [raw, simulation])
+    config = opts.get('send_config', {})
+    out['preflight'] = rpc(side, 'sendTransaction', [raw, {'encoding': 'base64', 'preflightCommitment': 'confirmed', **config}])
     if 'error' in out['preflight']:
         # The same transaction once more without the check, to see what the chain itself makes of it.
-        out['send'] = rpc(side, 'sendTransaction', [raw, {'encoding': 'base64', 'skipPreflight': True}])
+        out['send'] = rpc(side, 'sendTransaction', [raw, {'encoding': 'base64', 'skipPreflight': True, **config}])
     sig = (out.get('send') or out['preflight']).get('result')
+    if opts.get('check_signature'):
+        sig = str(tx.signatures[0])  # Even when both calls refused the transaction.
     if sig:
         status = s.wait(sig) if not opts.get('never_lands') else (time.sleep(4), rpc(side, 'getSignatureStatuses', [[sig]])['result']['value'][0])[1]
         out['landed'] = bool(status)
@@ -218,7 +228,9 @@ def ask(side, name):
     for a in opts.get('look', []):
         v = rpc(side, 'getAccountInfo', [str(a), {'encoding': 'base64', 'commitment': 'confirmed'}])
         out['account ' + str(a)[:8]] = (v.get('result') or v).get('value') if 'result' in v else v
-    return tidy(out, names, rents(side))
+    if 'also' in opts:
+        out['also'] = opts['also'](s, tx)
+    return tidy(out, names, {**rents(side), **opts.get('rent', {})})
 
 
 # Reported by others already, so it is left out here.
@@ -294,4 +306,5 @@ def main():
         json.dump(everything, open(file, 'w'), indent=1)
 
 
-main()
+if __name__ == '__main__':
+    main()

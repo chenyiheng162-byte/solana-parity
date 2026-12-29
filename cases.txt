@@ -1,1 +1,0 @@
-transfer_ok sent_twice nonce_used loader_garbage
