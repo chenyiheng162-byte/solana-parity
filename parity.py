@@ -176,8 +176,6 @@ def tidy(x, names, rent):
     """What has to be different is no difference."""
     if isinstance(x, dict):
         x = dict(x)
-        if type(x.get('contextSlot')) is int:
-            x['contextSlot'] = '<slot>'
         # Programs hold different amounts on both sides, so what counts is how a balance changed.
         if isinstance(x.get('preBalances'), list) and isinstance(x.get('postBalances'), list):
             x['balanceChanges'] = [b - a for a, b in zip(x.pop('preBalances'), x.pop('postBalances'))]
@@ -187,8 +185,6 @@ def tidy(x, names, rent):
     if isinstance(x, list):
         return [tidy(v, names, rent) for v in x]
     if isinstance(x, str):
-        if x in rent:  # Exact encoded instructions containing a known rent amount.
-            return rent[x]
         for a, b in names.items():
             x = x.replace(a, b)
     return x
@@ -200,24 +196,20 @@ def ask(side, name):
     s.fund(payer.pubkey())
     out = {}
     tx = CASES[name](s, payer)
+    if isinstance(tx, dict):  # A case doing its own time-sensitive RPC sequence.
+        return tidy(tx, {}, rents(side))
     opts = {}
     if isinstance(tx, tuple):
         tx, opts = tx
     raw = enc(tx) if isinstance(tx, T) else tx
     names = {str(tx.message.recent_blockhash): '<blockhash>', str(tx.signatures[0]): '<signature>'} if isinstance(tx, T) else {}
     if not opts.get('no_simulation'):
-        simulation = {'encoding': 'base64', 'commitment': 'confirmed', 'sigVerify': opts.get('verify', False),
-                      'replaceRecentBlockhash': opts.get('replace', False), 'innerInstructions': True,
-                      **opts.get('simulation', {})}
-        out['simulate'] = rpc(side, 'simulateTransaction', [raw, simulation])
-    config = opts.get('send_config', {})
-    out['preflight'] = rpc(side, 'sendTransaction', [raw, {'encoding': 'base64', 'preflightCommitment': 'confirmed', **config}])
+        out['simulate'] = rpc(side, 'simulateTransaction', [raw, {'encoding': 'base64', 'commitment': 'confirmed', 'sigVerify': opts.get('verify', False), 'replaceRecentBlockhash': opts.get('replace', False), 'innerInstructions': True, **opts.get('simulation', {})}])
+    out['preflight'] = rpc(side, 'sendTransaction', [raw, {'encoding': 'base64', 'preflightCommitment': 'confirmed', **opts.get('send_config', {})}])
     if 'error' in out['preflight']:
         # The same transaction once more without the check, to see what the chain itself makes of it.
-        out['send'] = rpc(side, 'sendTransaction', [raw, {'encoding': 'base64', 'skipPreflight': True, **config}])
-    sig = (out.get('send') or out['preflight']).get('result')
-    if opts.get('check_signature'):
-        sig = str(tx.signatures[0])  # Even when both calls refused the transaction.
+        out['send'] = rpc(side, 'sendTransaction', [raw, {'encoding': 'base64', 'skipPreflight': True, **opts.get('send_config', {})}])
+    sig = str(tx.signatures[0]) if opts.get('check_signature') else (out.get('send') or out['preflight']).get('result')
     if sig:
         status = s.wait(sig) if not opts.get('never_lands') else (time.sleep(4), rpc(side, 'getSignatureStatuses', [[sig]])['result']['value'][0])[1]
         out['landed'] = bool(status)
@@ -229,7 +221,7 @@ def ask(side, name):
         v = rpc(side, 'getAccountInfo', [str(a), {'encoding': 'base64', 'commitment': 'confirmed'}])
         out['account ' + str(a)[:8]] = (v.get('result') or v).get('value') if 'result' in v else v
     if 'also' in opts:
-        out['also'] = opts['also'](s, tx)
+        out['also'] = opts['also'](s, tx, out)
     return tidy(out, names, {**rents(side), **opts.get('rent', {})})
 
 
@@ -288,14 +280,15 @@ def main():
 
         with ThreadPoolExecutor(int(os.environ.get('AT_ONCE', 8))) as pool:
             for name, got in zip(wanted, pool.map(both, wanted)):
-                found = [d for d in diff(got['agave'], got['surfpool']) if d[0].split('.')[-1] not in KNOWN]
+                compared = getattr(CASES[name], 'compare', diff)(got['agave'], got['surfpool'])
+                found = [d for d in (compared or ()) if d[0].split('.')[-1] not in KNOWN]
                 broke = any('broke' in v for v in got.values())
                 fresh = [d for d in found if number(name, d) is None]
                 everything[name] = {**got, 'differences': found}
                 bad += bool(found)
                 new += bool(fresh)
                 old = sorted({number(name, d) for d in found} - {None})
-                print(('BROKE   ' if broke else 'NEW     ' if fresh else 'known   ' if found else 'same    ') + name + ' — ' + (CASES[name].__doc__ or '').strip() + (f'  (found before: {", ".join(map(str, old))})' if old else ''), flush=True)
+                print(('BROKE   ' if broke else 'timing  ' if compared is None else 'NEW     ' if fresh else 'known   ' if found else 'same    ') + name + ' — ' + (CASES[name].__doc__ or '').strip() + (f'  (found before: {", ".join(map(str, old))})' if old else ''), flush=True)
                 for path, a, b in found if all_of_it else fresh:
                     print(f'    {path}\n      agave:    {json.dumps(a, ensure_ascii=False)[:420]}\n      surfpool: {json.dumps(b, ensure_ascii=False)[:420]}', flush=True)
     finally:

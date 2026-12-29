@@ -1,22 +1,93 @@
 # Loader v3. Program, ProgramData and Buffer have 36, 45 and 37 bytes of metadata.
-@lru_cache
-def memo_elf(side):
-    s = Side(side)
-    v = account(s, MEMO)
-    data = base64.b64decode(v['data'][0])
-    if v['owner'] == str(LOADER):
-        if data[:4] != u32(2):
-            raise ValueError('invalid Memo Program')
-        v = account(s, P.from_bytes(data[4:36]))
-        data = base64.b64decode(v['data'][0])
-        if v['owner'] != str(LOADER) or data[:4] != u32(3):
-            raise ValueError('invalid Memo ProgramData')
-        data = data[45:]
-    elif v['owner'] not in ('BPFLoader1111111111111111111111111111111111', 'BPFLoader2111111111111111111111111111111111'):
-        raise ValueError('unknown Memo loader ' + v['owner'])
-    if not data.startswith(b'\x7fELF'):
-        raise ValueError('no Memo ELF')
-    return data
+def setup_tx(s, tx):
+    """Require successful execution, including when sendTransaction returned a signature."""
+    r = rpc(s.name, 'sendTransaction', [enc(tx), {'encoding': 'base64', 'preflightCommitment': 'confirmed'}])
+    if r.get('result') != str(tx.signatures[0]):
+        raise RuntimeError(f'setup send on {s.name}: {r}')
+    status = s.wait(r['result'])
+    if not status or status['err'] is not None:
+        raise RuntimeError(f'setup status on {s.name}: {status}')
+    return status['slot']
+
+
+def wait_slot(s, target, commitment='confirmed'):
+    deadline = time.monotonic() + 45
+    slot = None
+    while time.monotonic() < deadline:
+        slot = rpc(s.name, 'getSlot', [{'commitment': commitment}])['result']
+        if slot >= target:
+            return
+        time.sleep(.01 if commitment == 'processed' else .15)
+    raise TimeoutError(f'{s.name} {commitment} slot {slot}, wanted {target}')
+
+
+def account(s, address, observe=False):
+    r = rpc(s.name, 'getAccountInfo', [str(address), {'encoding': 'base64', 'commitment': 'confirmed'}])
+    if 'error' in r:
+        if observe:
+            return r
+        raise RuntimeError(f'getAccountInfo {address}: {r}')
+    return r['result']['value']
+
+
+def loader_elf(marker):
+    """A complete ELF64 shared object, little endian, with one sBPF v0 function."""
+    # The first two bytes of a word on the stack hold the marker.
+    # One 8-byte instruction: opcode, src:dst nibbles, signed offset, immediate.
+    def ins(op, regs=0, offset=0, imm=0):
+        return struct.pack('<BBhI', op, regs, offset, imm)
+
+    text = (ins(0xbf, 0xa1) +                        # r1 = r10 (frame pointer)
+            ins(0x07, 1, imm=0xfffffff8) +           # r1 -= 8
+            ins(0x62, 1, imm=int.from_bytes(marker, 'little')) +  # *(u32 *)r1
+            ins(0xb7, 2, imm=len(marker)) +          # r2 = byte count
+            ins(0x85, imm=0xffffffff) +             # sol_set_return_data(r1, r2)
+            ins(0xb7, 0) + ins(0x95))                # return success
+
+    # v0 treats ordinary call immediates as relative branches. A -1 placeholder
+    # and R_BPF_64_32 tell the loader to resolve symbol 1 at the call instead.
+    names = b'\0.text\0.dynstr\0.dynsym\0.rel.dyn\0.dynamic\0.shstrtab\0'
+    strings = b'\0sol_set_return_data\0'
+    symbols = bytes(24) + struct.pack('<IBBHQQ', 1, 0x10, 0, 0, 0, 0)
+    code = 64 + 2 * 56
+    reloc = struct.pack('<QQ', code + 4 * 8, (1 << 32) | 10)
+    # Build the payload in file order. v0 uses file offsets as virtual addresses.
+    image = bytearray(code)
+    sections = [bytes(64)]  # reserved section 0
+
+    def add(name, kind, flags, data, link=0, entry=0, info=0):
+        offset = len(image)
+        sections.append(struct.pack('<IIQQQQIIQQ', names.index(name), kind, flags,
+                                    offset if flags else 0, offset, len(data),
+                                    link, info, 8, entry))
+        image.extend(data)
+        image.extend(bytes(-len(image) % 8))
+        return offset
+
+    add(b'.text', 1, 6, text)                       # 1 PROGBITS, alloc + exec
+    st = add(b'.dynstr', 3, 2, strings)              # 2 STRTAB
+    sy = add(b'.dynsym', 11, 2, symbols, 2, 24, 1)  # 3 DYNSYM -> 2
+    re = add(b'.rel.dyn', 9, 2, reloc, 3, 16, 1)    # 4 REL -> 3, applies to 1
+    # DT_STRTAB, STRSZ, SYMTAB, SYMENT, REL, RELSZ, RELENT, NULL.
+    tags = [(5, st), (10, len(strings)), (6, sy), (11, 24),
+            (17, re), (18, len(reloc)), (19, 16), (0, 0)]
+    dynamic = b''.join(struct.pack('<QQ', *pair) for pair in tags)
+    dy = add(b'.dynamic', 6, 3, dynamic, 2, 16)     # 5 DYNAMIC -> 2
+    add(b'.shstrtab', 3, 0, names)                  # 6 section names
+    ident = b'\x7fELF\x02\x01\x01'.ljust(16, b'\0')
+    image[:64] = struct.pack('<16sHHIQQQIHHHHHH', ident, 3, 247, 1,  # ET_DYN, EM_BPF
+                             code, 64, len(image), 0,               # entry, phoff, shoff, v0
+                             64, 56, 2, 64, len(sections), 6)
+
+    def segment(kind, flags, offset, size):
+        return struct.pack('<IIQQQQQQ', kind, flags, offset, offset, offset, size, size, 8)
+    image[64:code] = (segment(1, 5, code, len(text)) +   # PT_LOAD, read/execute
+                      segment(2, 6, dy, len(dynamic)))   # PT_DYNAMIC
+    return bytes(image) + b''.join(sections)
+
+
+LOADER_V1 = loader_elf(b'v1')
+LOADER_V2 = loader_elf(b'v2')
 
 
 def loader_write(buf, authority, offset, data):
@@ -25,30 +96,7 @@ def loader_write(buf, authority, offset, data):
 
 
 def fill_buffer(s, me, buf, data, padding):
-    # Submit the entire batch before polling. Writes are disjoint, even if reordered.
-    bh = s.blockhash()
-    pending = []
-    for offset in range(0, len(data), 960):
-        ix = loader_write(buf, me.pubkey(), offset, data[offset:offset+960])
-        tx = s.sign([ix], [me], blockhash=bh)
-        r = rpc(s.name, 'sendTransaction', [enc(tx), {'encoding': 'base64', 'skipPreflight': True}])
-        if r.get('result') != str(tx.signatures[0]):
-            raise RuntimeError(f'write at {offset}: {r}')
-        pending.append(r['result'])
-    deadline = time.monotonic() + 45
-    while pending:
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f'{s.name} missing {len(pending)} buffer writes')
-        statuses = rpc(s.name, 'getSignatureStatuses', [pending])['result']['value']
-        if len(statuses) != len(pending):
-            raise ValueError('short write status list')
-        for status in statuses:
-            if status and status['err'] is not None:
-                raise RuntimeError(f'buffer write: {status}')
-        pending = [sig for sig, v in zip(pending, statuses)
-                   if not v or v['confirmationStatus'] not in ('confirmed', 'finalized')]
-        if pending:
-            time.sleep(.2)
+    setup_tx(s, s.sign([loader_write(buf, me.pubkey(), 0, data)], [me]))
     actual = base64.b64decode(account(s, buf)['data'][0])
     if actual != u32(1) + b'\1' + bytes(me.pubkey()) + data + bytes(padding):
         raise ValueError('buffer readback differs from the bytes written')
@@ -67,7 +115,7 @@ def loader_b58(data):
 class Loader:
     def __init__(self, s, me):
         self.s, self.me, self.payer = s, me, me.pubkey()
-        self.program = self.key('program')
+        self.program = self.key('test-program')
         self.p = self.program.pubkey()
         self.pd = P.find_program_address([bytes(self.p)], LOADER)[0]
         self.buf = None
@@ -77,17 +125,11 @@ class Loader:
         return key(f'loader/{self.payer}/{role}')
 
     def buffer(self, data=None, tail=0):
-        if self.buf is not None:
-            # Two copies of Memo plus rent can exceed the initial SOL.
-            sig = rpc(self.s.name, 'requestAirdrop', [str(self.payer), 600_000_000])['result']
-            status = self.s.wait(sig)
-            if not status or status['err'] is not None:
-                raise RuntimeError(f'second buffer funding: {status}')
         b = self.key('first' if self.buf is None else 'second')
         self.buf = b.pubkey()
         self.size = len(data) if data is not None else 8
         # Fixed excess lamports make buffer refunds identical across rent schedules.
-        self.funds = 600_000_000 if self.size > 1024 else 10_000_000
+        self.funds = 20_000_000
         init = I(LOADER, u32(0), [M(self.buf, False, True), M(self.payer, False, False)])
         setup_tx(self.s, self.s.sign([create(self.payer, self.buf, self.funds, 37+self.size, LOADER), init], [self.me, b]))
         if data is not None:
@@ -101,7 +143,7 @@ class Loader:
                   M(SYS, False, False), M(self.payer, True, False)])
 
     def ready(self, live=True, bad=False, tail=0):
-        self.buffer(b'not an ELF' if bad else memo_elf(self.s.name), tail)
+        self.buffer(b'not an ELF' if bad else LOADER_V1, tail)
         # Pre-create Program so even a same-transaction call references an existing account.
         ixs = [create(self.payer, self.p, 2_000_000, 36, LOADER)]
         if live:
@@ -136,8 +178,19 @@ class Loader:
         wait_slot(self.s, slot + 1)
         return self
 
-    def observe(self, s, tx):
+    def observe(self, s, tx, out):
         result = {}
+        # getTransaction uses base58 for unparsed System CPI instruction data.
+        # Replace only the entire payload at this location, never a log substring.
+        meta = out.get('transaction', {}).get('meta') or {}
+        for group in meta.get('innerInstructions') or []:
+            for ix in group['instructions']:
+                if isinstance(ix.get('data'), str) and ix['data'] in self.system_data:
+                    ix['data'] = self.system_data[ix['data']]
+        if any(tx.message.account_keys[ix.program_id_index] == self.p for ix in tx.message.instructions):
+            result['marker'] = loader_marker(meta, self.p)
+            value = out.get('simulate', {}).get('result', {}).get('value')
+            result['simulationMarker'] = loader_marker(value, self.p)
         for name, addr in [('program', self.p), ('data', self.pd), ('buffer', self.buf)]:
             v = account(s, addr, observe=True)
             if v and 'data' in v:
@@ -159,9 +212,10 @@ class Loader:
         extra = larger - rent
         amounts = {rent: f'<rent of {size}>', larger: f'<rent of {size+10240}>',
                    extra: '<extension rent>', extra+5000: '<extension rent + fee>',
-                   rent-5000: '<close refund - fee>', self.funds-rent-5000: '<buffer - rent - fee>',
-                   loader_b58(u32(0)+u64(rent)+u64(size)+bytes(LOADER)): f'<create ProgramData {size} at rent>',
-                   loader_b58(u32(2)+u64(extra)): '<transfer extension rent>'}
+                   rent-5000: '<close refund - fee>', self.funds-rent-5000: '<buffer - rent - fee>'}
+        self.system_data = {
+            loader_b58(u32(0)+u64(rent)+u64(size)+bytes(LOADER)): f'<create ProgramData {size} at rent>',
+            loader_b58(u32(2)+u64(extra)): '<transfer extension rent>'}
         return self.s.sign(list(ixs), [self.me] + ([signer] if signer else [])), {'also': self.observe, 'rent': amounts}
 
 
@@ -169,7 +223,7 @@ class Loader:
 def loader_write_end(s, me):
     """Write the last 512 bytes exactly to the buffer boundary and deploy"""
     l = Loader(s, me).ready(live=False, tail=512)
-    return l.finish(loader_write(l.buf, l.payer, l.size-512, memo_elf(s.name)[-512:]), l.deploy())
+    return l.finish(loader_write(l.buf, l.payer, l.size-512, LOADER_V1[-512:]), l.deploy())
 @case
 def loader_write_short(s, me):
     """The buffer is one byte too small for the write"""
@@ -191,11 +245,108 @@ def loader_call_now(s, me):
     """Deploy and invoke the new program in the same transaction"""
     l = Loader(s, me).ready(live=False)
     return l.finish(l.deploy(), l.call())
+
+
+def loader_marker(meta, program):
+    """Read the executed version, independent of the bytes stored in ProgramData."""
+    ret = (meta or {}).get('returnData')
+    if not ret:
+        return None
+    if ret.get('programId') == str(program):
+        for marker in ('v1', 'v2'):
+            if ret.get('data') == [base64.b64encode(marker.encode()).decode(), 'base64']:
+                return marker
+    return ret  # unexpected payload or program id
+
+
+def loader_follow(s, me, upgrade, later):
+    # Prepare both signatures before sending. Waiting for confirmation, simulating
+    # the call or preflighting against a confirmed bank would miss the open slot.
+    l = Loader(s, me).ready(live=upgrade)
+    if upgrade:
+        l.buffer(LOADER_V2)
+    change = s.sign([l.upgrade() if upgrade else l.deploy()], [me])
+    call = s.sign([l.call()], [me], blockhash=change.message.recent_blockhash)
+    parent = str(change.signatures[0])
+    sent = rpc(s.name, 'sendTransaction', [enc(change), {'encoding': 'base64', 'preflightCommitment': 'confirmed'}])
+    if sent.get('result') != parent:
+        raise RuntimeError(f'loader setup send: {sent}')
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        first = rpc(s.name, 'getSignatureStatuses', [[parent]])['result']['value'][0]
+        if first:
+            if first['err'] is not None:
+                raise RuntimeError(f'loader setup execution: {first}')
+            break
+        time.sleep(.01)
+    else:
+        raise TimeoutError('loader setup did not land')
+    if later:
+        wait_slot(s, first['slot'] + 1, 'processed')
+    sent = rpc(s.name, 'sendTransaction', [enc(call), {'encoding': 'base64', 'skipPreflight': True}])
+    confirmed = s.wait(parent)
+    if not confirmed or confirmed['err'] is not None:
+        raise RuntimeError(f'loader setup confirmation: {confirmed}')
+    sig = str(call.signatures[0])
+    if sent.get('result') != sig:
+        return {'send': sent}
+    status = s.wait(sig)
+    if not status:
+        return {'landed': False}
+    delta = status['slot'] - confirmed['slot']
+    timing = 'same' if delta == 0 else 'next' if delta == 1 else 'later' if delta > 1 else 'earlier'
+    # Status can arrive just ahead of the transaction index.
+    config = {'encoding': 'json', 'commitment': 'confirmed', 'maxSupportedTransactionVersion': 0}
+    for _ in range(10):
+        reply = rpc(s.name, 'getTransaction', [sig, config])
+        if 'error' in reply or reply.get('result') is not None:
+            break
+        time.sleep(.05)
+    meta = (reply.get('result') or {}).get('meta')
+    return {'landed': True, 'callSlot': timing, 'err': status['err'],
+            'marker': loader_marker(meta, l.p), 'transaction': reply.get('error', meta)}
+
+
+def compare_calls(a, b):
+    # Keep both samples in --json. Only compare execution in equivalent windows:
+    # at deployment/upgrade, or after the one-slot visibility delay.
+    if a.get('landed') and b.get('landed'):
+        windows = {a['callSlot'], b['callSlot']}
+        if 'same' in windows and windows.intersection({'next', 'later'}):
+            return None
+        if windows == {'next', 'later'}:
+            a, b = dict(a), dict(b)
+            del a['callSlot'], b['callSlot']
+    return diff(a, b)
+
+
+@case
+def loader_call_immediate(s, me):
+    """Send a separate call as soon as deployment is processed"""
+    return loader_follow(s, me, False, False)
 @case
 def loader_call_later(s, me):
-    """Invoke Memo after the deployment slot has passed"""
-    l = Loader(s, me).ready()
-    return l.finish(l.call())
+    """Call v1 targeting the slot after deployment"""
+    return loader_follow(s, me, False, True)
+@case
+def loader_upgrade_immediate(s, me):
+    """Send a separate call as soon as the upgrade is processed"""
+    return loader_follow(s, me, True, False)
+@case
+def loader_upgrade_later(s, me):
+    """Call v2 targeting the slot after upgrade"""
+    return loader_follow(s, me, True, True)
+@case
+def loader_upgrade_now(s, me):
+    """Upgrade to v2 and invoke in the same transaction"""
+    l = Loader(s, me).ready().buffer(LOADER_V2)
+    return l.finish(l.upgrade(), l.call())
+
+
+for probe in (loader_call_immediate, loader_call_later, loader_upgrade_immediate, loader_upgrade_later):
+    probe.compare = compare_calls
+
+
 @case
 def loader_extend(s, me):
     """The upgrade authority extends ProgramData by 10 KiB"""
@@ -213,20 +364,20 @@ def loader_extend_legacy(s, me):
     return l.finish(l.extend(checked=False))
 @case
 def loader_upgrade(s, me):
-    """Upgrade from a second freshly written Memo buffer"""
-    l = Loader(s, me).ready().buffer(memo_elf(s.name))
+    """Upgrade v1 to v2 from a fresh buffer"""
+    l = Loader(s, me).ready().buffer(LOADER_V2)
     return l.finish(l.upgrade())
 @case
 def loader_upgrade_wrong_buffer(s, me):
     """The new buffer has been handed to a different authority"""
-    l = Loader(s, me).ready().buffer(memo_elf(s.name))
+    l = Loader(s, me).ready().buffer(LOADER_V2)
     change = I(LOADER, u32(4), [M(l.buf, False, True), M(l.payer, True, False), M(l.key('owner').pubkey(), False, False)])
     setup_tx(s, s.sign([change], [me]))
     return l.finish(l.upgrade())
 @case
 def loader_upgrade_frozen(s, me):
     """Try to upgrade after permanently removing the upgrade authority"""
-    l = Loader(s, me).ready().buffer(memo_elf(s.name))
+    l = Loader(s, me).ready().buffer(LOADER_V2)
     freeze = I(LOADER, u32(4), [M(l.pd, False, True), M(l.payer, True, False)])
     setup_tx(s, s.sign([freeze], [me]))
     return l.finish(l.upgrade())
@@ -249,5 +400,5 @@ def loader_call_closed(s, me):
 @case
 def loader_redeploy(s, me):
     """Try to deploy a new buffer at the closed program's original address"""
-    l = Loader(s, me).ready().closed().buffer(memo_elf(s.name))
+    l = Loader(s, me).ready().closed().buffer(LOADER_V2)
     return l.finish(l.deploy())

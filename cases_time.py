@@ -1,6 +1,37 @@
 from solders import system_program as system
 
 
+def setup_tx(s, tx):
+    """Require successful execution, including when sendTransaction returned a signature."""
+    r = rpc(s.name, 'sendTransaction', [enc(tx), {'encoding': 'base64', 'preflightCommitment': 'confirmed'}])
+    if r.get('result') != str(tx.signatures[0]):
+        raise RuntimeError(f'setup send on {s.name}: {r}')
+    status = s.wait(r['result'])
+    if not status or status['err'] is not None:
+        raise RuntimeError(f'setup status on {s.name}: {status}')
+    return status['slot']
+
+
+def wait_slot(s, target, commitment='confirmed'):
+    deadline = time.monotonic() + 45
+    slot = None
+    while time.monotonic() < deadline:
+        slot = rpc(s.name, 'getSlot', [{'commitment': commitment}])['result']
+        if slot >= target:
+            return
+        time.sleep(.01 if commitment == 'processed' else .15)
+    raise TimeoutError(f'{s.name} {commitment} slot {slot}, wanted {target}')
+
+
+def account(s, address, observe=False):
+    r = rpc(s.name, 'getAccountInfo', [str(address), {'encoding': 'base64', 'commitment': 'confirmed'}])
+    if 'error' in r:
+        if observe:
+            return r
+        raise RuntimeError(f'getAccountInfo {address}: {r}')
+    return r['result']['value']
+
+
 def time_key(me, role):
     return key(f'time/{me.pubkey()}/{role}')
 
@@ -9,24 +40,35 @@ def valid(s, bh, **config):
     return rpc(s.name, 'isBlockhashValid', [str(bh), {'commitment': 'confirmed', **config}])
 
 
-def status_read(s, tx, history=False, original=None):
+def status_read(s, tx, history=False, original=None, delayed=False):
     r = rpc(s.name, 'getSignatureStatuses', [[str(tx.signatures[0])], {'searchTransactionHistory': history}])
     if 'result' in r:
         for item in r['result']['value']:
             if item:
                 if original is not None:
                     item['originalSlot'] = item['slot'] == original
-                # Counts and finalization advance while we poll.
-                item.pop('confirmations', None)
-                if item.get('confirmationStatus') in ('confirmed', 'finalized'):
+                # The numeric count advances every block. Null means rooted.
+                if 'confirmations' in item:
+                    count = item.pop('confirmations')
+                    if not delayed:
+                        item['confirmations'] = None if count is None else 'count'
+                # Only a replay sampled after the four-second observation window
+                # can legitimately cross the original transaction's root while waiting.
+                if delayed and item.get('confirmationStatus') in ('confirmed', 'finalized'):
                     item['confirmationStatus'] = 'confirmed or better'
     return r
 
 
-def timed(tx, before=None, after=None, **opts):
-    def observe(s, tx):
-        return {**(before or {}), 'history': status_read(s, tx, True),
-                **(after(s, tx) if after else {})}
+def timed(tx, before=None, after=None, delayed=False, **opts):
+    def observe(s, tx, out):
+        extra = {**(before or {}), 'history': status_read(s, tx, True, delayed=delayed),
+                 **(after(s, tx) if after else {})}
+        # Only minContextSlot failures contain an absolute contextSlot outside context.
+        for reply in [*out.values(), *extra.values()]:
+            data = (reply.get('error') or {}).get('data') if isinstance(reply, dict) else None
+            if isinstance(data, dict) and type(data.get('contextSlot')) is int:
+                data['contextSlot'] = '<slot>'
+        return extra
     return tx, {'also': observe, 'check_signature': True, **opts}
 
 
@@ -115,8 +157,8 @@ class TimeNonce:
                 data = base64.b64decode(v.pop('data')[0])
                 v.update(state=(data[:40] + data[72:]).hex(), changed=data[40:72] != prior[40:72],
                          matchesOriginal=data[40:72] == bytes(self.bh))
-            return {'nonce': v, 'recent': status_read(s, tx, original=original)}
-        return timed(tx, {'validAsBlockhash': valid(self.s, self.bh)}, observe, never_lands=reject)
+            return {'nonce': v, 'recent': status_read(s, tx, original=original, delayed=original is not None)}
+        return timed(tx, {'validAsBlockhash': valid(self.s, self.bh)}, observe, delayed=original is not None, never_lands=reject)
 
 
 @case
@@ -164,11 +206,11 @@ def time_payment_again(s, me):
     tx = s.sign([transfer(me.pubkey(), dest, 5_000_000)], [me])
     slot = setup_tx(s, tx)
     def observe(s, tx):
-        return {'recent': status_read(s, tx, original=slot),
+        return {'recent': status_read(s, tx, original=slot, delayed=True),
                 'balance': rpc(s.name, 'getBalance', [str(dest), {'commitment': 'confirmed'}])}
     # sent_twice already covers duplicate simulation (NOTES #1).
     return timed(tx, {'first': status_read(s, tx, original=slot)}, observe,
-                 no_simulation=True, never_lands=True, send_config={'maxRetries': 0})
+                 delayed=True, no_simulation=True, never_lands=True, send_config={'maxRetries': 0})
 
 
 def context_case(s, me, future):
@@ -197,8 +239,10 @@ def commitment_case(s, me, level, source):
     bh = Hash.from_string(info['value']['blockhash'])
     tx = s.sign([memo(b'commitment')], [me], blockhash=bh)
     before = {'valid': valid(s, bh, commitment=level)}
-    if source != level and rpc(s.name, 'getSlot', [{'commitment': level}])['result'] >= info['context']['slot']:
-        raise RuntimeError('fresh hash slot already finalized')
+    if source != level:
+        root = rpc(s.name, 'getSlot', [{'commitment': level}])['result']
+        before['rootReachedHash'] = root >= info['context']['slot']
+        before['hashSlotGap'] = slot_gap(info['context']['slot'], root)
     return timed(tx, before, simulation={'commitment': level}, send_config={'preflightCommitment': level})
 
 
@@ -212,8 +256,84 @@ def time_finalized(s, me):
     return commitment_case(s, me, 'finalized', 'finalized')
 @case
 def time_too_new(s, me):
-    """Check a confirmed blockhash against the older finalized bank"""
+    """Check how much of the confirmed tip the finalized bank sees"""
     return commitment_case(s, me, 'finalized', 'confirmed')
+
+
+def slot_gap(confirmed, finalized):
+    gap = confirmed - finalized
+    if gap <= 0:
+        return 'caught up'
+    if gap <= 4:
+        return '1-4 behind'
+    if gap <= 15:
+        return '5-15 behind'
+    return '16+ behind'
+
+
+def fresh_payment(s, me):
+    dest = time_key(me, 'payee').pubkey()
+    tx = s.sign([transfer(me.pubkey(), dest, 5_000_000)], [me])
+    slot = setup_tx(s, tx)
+    return tx, slot, dest
+
+
+@case
+def time_finalized_transaction(s, me):
+    """Is a just-confirmed transfer visible to getTransaction at both levels?"""
+    tx, slot, _ = fresh_payment(s, me)
+    def read(level):
+        r = rpc(s.name, 'getTransaction', [str(tx.signatures[0]), {'encoding': 'json', 'commitment': level,
+                                                                  'maxSupportedTransactionVersion': 0}])
+        if not r.get('result'):
+            return r
+        t = r['result']
+        return {'originalSlot': t['slot'] == slot, 'err': (t.get('meta') or {}).get('err')}
+    # A visible transaction while the following root is still behind is
+    # different from a transaction already covered by the root.
+    return {'finalized': read('finalized'),
+            'rootReachedPayment': rpc(s.name, 'getSlot', [{'commitment': 'finalized'}])['result'] >= slot,
+            'confirmed': read('confirmed')}
+
+
+@case
+def time_finalized_status(s, me):
+    """What commitment does getSignatureStatuses actually report for a fresh transfer?"""
+    tx, slot, _ = fresh_payment(s, me)
+    # This RPC has no commitment parameter. Compare both sources with the actual root.
+    return {'recent': status_read(s, tx, original=slot),
+            'history': status_read(s, tx, history=True, original=slot),
+            'rootReachedPayment': rpc(s.name, 'getSlot', [{'commitment': 'finalized'}])['result'] >= slot}
+
+
+@case
+def time_finalized_balance(s, me):
+    """Read the new payee at finalized and confirmed, including context relative to payment"""
+    _, slot, dest = fresh_payment(s, me)
+    def read(level):
+        r = rpc(s.name, 'getBalance', [str(dest), {'commitment': level}])
+        if 'result' in r:
+            r['coversPayment'] = r['result']['context']['slot'] >= slot
+        return r
+    return {level: read(level) for level in ('finalized', 'confirmed')}
+
+
+@case
+def time_finalized_slot(s, me):
+    """Measure the confirmed-to-finalized gap just after a transfer"""
+    _, slot, _ = fresh_payment(s, me)
+    def read(level):
+        return rpc(s.name, 'getSlot', [{'commitment': level}])['result']
+    # Bracket the root read to avoid measuring a tick between consecutive RPCs.
+    for _ in range(4):
+        tip = read('confirmed')
+        root = read('finalized')
+        if tip == read('confirmed'):
+            break
+    return {'gap': slot_gap(tip, root), 'confirmedReachedPayment': tip >= slot,
+            'rootReachedPayment': root >= slot}
+
+
 @case
 def time_retries_zero(s, me):
     """Send a valid transfer with no retransmissions requested"""

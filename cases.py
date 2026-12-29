@@ -202,38 +202,5 @@ def cut_transaction(s, me):
 def too_long(s, me):
     """More than 1232 bytes"""
     return s.sign([memo(b'x' * 1200)], [me]), {'never_lands': True}
-
-
-def setup_tx(s, tx):
-    """Require successful execution, including when sendTransaction returned a signature."""
-    r = rpc(s.name, 'sendTransaction', [enc(tx), {'encoding': 'base64', 'preflightCommitment': 'confirmed'}])
-    if r.get('result') != str(tx.signatures[0]):
-        raise RuntimeError(f'setup send on {s.name}: {r}')
-    status = s.wait(r['result'])
-    if not status or status['err'] is not None:
-        raise RuntimeError(f'setup status on {s.name}: {status}')
-    return status['slot']
-
-
-def wait_slot(s, target, commitment='confirmed'):
-    deadline = time.monotonic() + 45
-    slot = None
-    while time.monotonic() < deadline:
-        slot = rpc(s.name, 'getSlot', [{'commitment': commitment}])['result']
-        if slot >= target:
-            return
-        time.sleep(.15)
-    raise TimeoutError(f'{s.name} {commitment} slot {slot}, wanted {target}')
-
-
-def account(s, address, observe=False):
-    r = rpc(s.name, 'getAccountInfo', [str(address), {'encoding': 'base64', 'commitment': 'confirmed'}])
-    if 'error' in r:
-        if observe:
-            return r
-        raise RuntimeError(f'getAccountInfo {address}: {r}')
-    return r['result']['value']
-
-
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cases_loader.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cases_time.py')).read())
