@@ -418,6 +418,97 @@ def compare_calls(a, b):
     return diff(a, b)
 
 
+def loader_block_pair(s, slot, parent, sig):
+    # The confirmed block can trail signature status. Use the same block for
+    # both positions and the call's return data, including failed calls.
+    config = {'commitment': 'confirmed', 'encoding': 'json', 'transactionDetails': 'full',
+              'rewards': False, 'maxSupportedTransactionVersion': 0}
+    for _ in range(10):
+        reply = rpc(s.name, 'getBlock', [slot, config])
+        rows = (reply.get('result') or {}).get('transactions') or []
+        positions = {row['transaction']['signatures'][0]: i for i, row in enumerate(rows)}
+        if parent in positions and sig in positions:
+            i, j = positions[parent], positions[sig]
+            meta = rows[j].get('meta')
+            if meta is not None:
+                return i, j, meta
+        time.sleep(.05)
+    return None
+
+
+def loader_same_slot(s, me, upgrade):
+    attempts = []
+    for attempt in range(1, 11):
+        l = Loader(s, me, f'/try{attempt}').ready(live=upgrade)
+        if upgrade:
+            l.replacement()
+        change = s.sign([l.upgrade() if upgrade else l.deploy()], [me])
+        call = s.sign([l.call()], [me], blockhash=change.message.recent_blockhash)
+        parent, sig = str(change.signatures[0]), str(call.signatures[0])
+        config = {'encoding': 'base64', 'skipPreflight': True}
+        first, second = [enc(change), config], [enc(call), config]
+        sent = rpc(s.name, 'sendTransaction', first)
+        invoked = rpc(s.name, 'sendTransaction', second)
+        if sent.get('result') != parent or invoked.get('result') != sig:
+            raise RuntimeError(f'loader pair submission: {sent}, {invoked}')
+
+        changed, called = s.wait(parent), s.wait(sig)
+        record = {'program': str(l.p), 'changeSlot': changed and changed['slot'],
+                  'callSlot': called and called['slot'], 'callError': called and called['err']}
+        attempts.append(record)
+        if changed and changed['err'] is not None:
+            raise RuntimeError(f'loader change failed: {changed}')
+        if not changed or not called:
+            record['reason'] = 'missing confirmation'
+            continue
+        if changed['slot'] != called['slot']:
+            record['reason'] = 'different slots'
+            continue
+        pair = loader_block_pair(s, changed['slot'], parent, sig)
+        if not pair:
+            record['reason'] = 'block order or metadata unavailable'
+            continue
+        i, j, meta = pair
+        record.update(changeIndex=i, callIndex=j)
+        if i >= j:
+            record['reason'] = 'call first'
+            continue
+        if meta['err'] != called['err']:
+            raise RuntimeError(f'call status disagrees with block: {record}, {meta}')
+        return {'attempts': attempt, 'samples': attempts, 'callSlot': 'same',
+                'err': called['err'], 'marker': loader_marker(meta, l.p), 'transaction': meta}
+
+    reasons = ', '.join(sorted({r['reason'] for r in attempts}))
+    return {'attempts': len(attempts), 'samples': attempts,
+            'timing': f'no verified change then call in one slot after {len(attempts)} tries ({reasons})'}
+
+
+def compare_same_slot(a, b):
+    if 'timing' in a or 'timing' in b:
+        return None
+
+    def execution(result):
+        if 'broke' in result:
+            return result
+        # Different retry counts also change the program id in logs and returnData.
+        program = result['samples'][-1]['program']
+        return tidy({k: result[k] for k in ('err', 'marker', 'transaction')}, {program: '<program>'}, {})
+    return diff(execution(a), execution(b))
+
+
+@loader_case
+def loader_call_same_slot(s, me):
+    """Call a new program after deployment in the same block, in a separate transaction"""
+    return loader_same_slot(s, me, False)
+@loader_case
+def loader_upgrade_same_slot(s, me):
+    """Call after upgrade in the same block and read the executed version"""
+    return loader_same_slot(s, me, True)
+
+
+loader_call_same_slot.compare = loader_upgrade_same_slot.compare = compare_same_slot
+
+
 @loader_case
 def loader_call_immediate(s, me):
     """Send a separate call as soon as deployment is processed"""

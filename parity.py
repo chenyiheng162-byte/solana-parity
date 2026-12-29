@@ -300,6 +300,11 @@ def main():
                 new += bool(fresh)
                 old = sorted({number(name, d) for d in found} - {None})
                 print(('BROKE   ' if broke else 'timing  ' if compared is None else 'NEW     ' if fresh else 'known   ' if found else 'same    ') + name + ' — ' + (CASES[name].__doc__ or '').strip() + (f'  (found before: {", ".join(map(str, old))})' if old else ''), flush=True)
+                for side, result in got.items():
+                    if 'timing' in result:
+                        print(f"    {side}: {result['timing']}", flush=True)
+                    elif 'attempts' in result and 'marker' in result:
+                        print(f"    {side}: attempts={result['attempts']} marker={result['marker']} err={result['err']}", flush=True)
                 for path, a, b in found if all_of_it else fresh:
                     print(f'    {path}\n      agave:    {json.dumps(a, ensure_ascii=False)[:420]}\n      surfpool: {json.dumps(b, ensure_ascii=False)[:420]}', flush=True)
     finally:
