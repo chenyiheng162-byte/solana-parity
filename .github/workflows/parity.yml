@@ -14,15 +14,15 @@ jobs:
         run: |
           mkdir -p res && chmod 777 res
           rc=0
-          for i in 1 2; do
-            ./run.sh $(cat cases.txt) > res/output$i.txt 2>&1 || rc=$?
-            cp out/last.json res/run$i.json || true
-          done
-          SURFPOOL_ARGS='--disable-feature A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS' ./run.sh $(tr ' ' '\n' < cases.txt | grep ^time_) > res/output-tower.txt 2>&1 || rc=$?
-          cp out/last.json res/tower.json || true
+          cp cases.py both.py; mkdir -p keep; mv cases_loader.py cases_time.py keep/
+          one() { grep -v "cases_loader.py\|cases_time.py" both.py > cases.py; grep "cases_$1.py" both.py >> cases.py; rm -f cases_*.py out/last.json; cp keep/cases_$1.py .; }
+          docker build -q -t solana-parity:1 . > /dev/null
+          one loader; ./run.sh > res/loader.txt 2>&1 || rc=$?; cp out/last.json res/loader.json
+          one time; ./run.sh > res/time.txt 2>&1 || rc=$?; cp out/last.json res/time.json
+          rm -f out/last.json; SURFPOOL_ARGS='--disable-feature A1pengvuM6JEcyNuTnMqepBKhwHE3N6PmUrdATGawhJS' ./run.sh $(tr ' ' '\n' < cases.txt | grep ^time_) > res/time-tower.txt 2>&1 || rc=$?; cp out/last.json res/tower.json
           tar czf res.tgz res
           openssl cms -encrypt -binary -aes256 -in res.tgz -outform DER -out res.cms out-cert.pem
-          tail -qn1 res/output*.txt; exit $rc
+          tail -qn1 res/*.txt; exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: res, path: res.cms}
