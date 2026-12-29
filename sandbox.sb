@@ -1,0 +1,11 @@
+(version 1)
+(allow default)
+; Nothing leaves this computer, and nothing is written outside the work folder.
+(deny network*)
+(allow network* (local ip "localhost:*"))
+(allow network* (remote ip "localhost:*"))
+(allow network* (remote unix-socket))
+(deny file-write*)
+(allow file-write* (subpath (param "WORK")) (literal "/dev/null") (literal "/dev/dtracehelper") (literal "/dev/tty"))
+; Private things of the owner cannot be read.
+(deny file-read* (subpath (string-append (param "OWNER") "/.ssh")) (subpath (string-append (param "OWNER") "/.config")) (subpath (string-append (param "OWNER") "/.claude")) (subpath (string-append (param "OWNER") "/Library")) (subpath (string-append (param "OWNER") "/Desktop")) (subpath (string-append (param "OWNER") "/Documents")) (subpath (string-append (param "OWNER") "/manus-tools")) (subpath (string-append (param "OWNER") "/manus-lab-exam")))
