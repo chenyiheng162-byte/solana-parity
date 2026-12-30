@@ -1,0 +1,20 @@
+name: box
+on: {push: , workflow_dispatch: }
+permissions: {contents: read}
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: run
+        env: {KIT_KEY: "${{ secrets.KIT_KEY }}"}
+        run: |
+          mkdir w; openssl enc -d -aes-256-cbc -pbkdf2 -pass env:KIT_KEY -in box.bin | tar xz -C w; unset KIT_KEY; rm box.bin
+          (cd w/copyhop && npm ci --ignore-scripts --no-audit --no-fund) > w/npm.log 2>&1 || echo npm failed
+          rc=0; (cd w && bash kit/run-all.sh) > w/run.log 2>&1 || rc=$?
+          docker version > w/docker.txt; mkdir -p res; cp -R w/kit/res w/kit/cases w/kit/extra w/*.log w/docker.txt res/ 
+          tar czf res.tgz res; openssl cms -encrypt -binary -aes256 -in res.tgz -outform DER -out res.cms out-cert.pem; echo done $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: res-box, path: res.cms}
