@@ -5,7 +5,7 @@ jobs:
   compare:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    strategy: {fail-fast: false, matrix: {part: [s1, s1again, s2, s3, s4, s5, s6, s7, s8, s9, f25, f146]}}
+    strategy: {fail-fast: false, matrix: {part: [s7, s7again, s20, s21, s22, s23, s24, s25, s26, f25, f146, cases]}}
     steps:
       - uses: actions/checkout@v4
       - name: run, keep the output closed until each line is judged
@@ -13,8 +13,8 @@ jobs:
         run: |
           mkdir -p res && chmod 777 res; rc=0
           docker build -q -t solana-parity:1 . > /dev/null
-          case $PART in s1again) A=1;; f25) A="21 --forget 2,5";; f146) A="22 --forget 1,4,6";; *) A=${PART#s};; esac
-          /usr/bin/time -v ./fuzz.sh $A > res/$PART.txt 2> res/$PART.err || rc=$?; cp out/last.json res/$PART.json
+          case $PART in s7again) A=7;; f25) A="11 --forget 2,5";; f146) A="12 --forget 1,4,6";; cases) A=;; *) A=${PART#s};; esac
+          S=./fuzz.sh; [ $PART = cases ] && S=./run.sh; /usr/bin/time -v $S $A > res/$PART.txt 2> res/$PART.err || rc=$?; cp out/last.json res/$PART.json
           tar czf res.tgz res
           openssl cms -encrypt -binary -aes256 -in res.tgz -outform DER -out res.cms out-cert.pem
           tail -qn1 res/*.txt; exit $rc

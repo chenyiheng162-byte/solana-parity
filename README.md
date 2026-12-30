@@ -27,6 +27,17 @@ What has to differ is taken out first: slots, blockhashes, signatures, times. Bo
 
 What was found so far is in [NOTES.md](NOTES.md).
 
+## Cases nobody wrote
+
+`fuzz.sh` invents transactions of the system, token, compute budget and memo programs. When both sides answer differently and no rule explains it, it takes parts away until only what matters is left, and prints that as a case.
+
+```sh
+./fuzz.sh 7                  # seed 7: 1000 transactions, six to nine minutes
+./fuzz.sh 7 --forget 2,5     # act as if numbers 2 and 5 of NOTES.md were not known, to see that it finds them
+```
+
+The same seed gives the same transactions. The output ends with a sum over all of them, so two runs are easy to compare.
+
 ## A new case
 
 Add a function to `cases.py`. It gets one side and a funded payer, and returns a signed transaction. It runs twice, once for each side.

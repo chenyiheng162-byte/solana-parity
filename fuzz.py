@@ -339,14 +339,19 @@ def run(pool, todo, alone=False):
 
 def rent_apart(tx, a, b):
     """The same, but for the rent this transaction pays: numbers differ by exactly the difference of the two rents."""
-    sizes = Counter(v[1] for ix in tx['ixs'] for v in ix['args'].values() if isinstance(v, list))
+    paid = [v for ix in tx['ixs'] for v in ix['args'].values() if isinstance(v, list)]
+    sizes = Counter(v[1] for v in paid)
     if not sizes or type(a) is not type(b) or not isinstance(a, (int, str)) or isinstance(a, bool):
         return False
     step = {n: rent('surfpool', n) - rent('agave', n) for n in sizes}
     fine = {sum(c * step[n] for c, n in zip(cs, sizes)) for cs in itertools.product(*(range(-k, k + 1) for k in sizes.values()))}
-    x, y = (re.findall(r'\d+', str(v)) for v in (a, b))
     if isinstance(a, int):
         return b - a in fine
+    # The memo program prints the bytes it can't read, and the rent can be among them. It then stops at another byte.
+    for _, size, more in paid:
+        a, b = (v.replace(str([*parity.u64(rent(side, size) + more)])[1:-1], 'rent') for side, v in (('agave', a), ('surfpool', b)))
+    a, b = (re.sub(r'(invalid utf-8 sequence of) \d+ bytes from index \d+', r'\1', v) for v in (a, b))
+    x, y = (re.findall(r'\d+', v) for v in (a, b))
     return re.sub(r'\d+', '#', a) == re.sub(r'\d+', '#', b) and all(int(q) - int(p) in fine for p, q in zip(x, y))
 
 
@@ -354,10 +359,15 @@ rent = parity.lru_cache(None)(lambda side, size: Side(side).rent(size))
 
 
 def refused(got):
-    """Number 2: Agave does not take the transaction (-32602), Surfpool names the same reason but as a failed simulation"""
+    """Number 2: Agave does not take the transaction (-32602), Surfpool names the same reason but as a failed simulation.
+    If the signature is wrong as well, Surfpool names that in preflight, and the reason only in the simulation without it."""
     a, b = (got[s].get('preflight', {}).get('error') or {} for s in ('agave', 'surfpool'))
     text = lambda e, start: str(e.get('message')).split('\n')[0].removeprefix(start)
-    return a.get('code') == -32602 and b.get('code') == -32002 and text(a, 'invalid transaction: ') == text(b, 'Transaction simulation failed: ')
+    if a.get('code') != -32602 or b.get('code') != -32002:
+        return False
+    if (b.get('data') or {}).get('err') == 'SignatureFailure':
+        return any(words in str(a['message']) and name in str(err(got['surfpool'])) for words, name in (('duplicate instruction', 'DuplicateInstruction'), ('invalid instruction data', 'InvalidInstructionData')))
+    return text(a, 'invalid transaction: ') == text(b, 'Transaction simulation failed: ')
 
 
 # The rules of parity.py that go by the name of a case, written so that they look at the answers instead.
@@ -392,6 +402,9 @@ def kind(path, a, b):
     if isinstance(a, list) and isinstance(b, list):
         i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
         a, b = (v[i] if i < len(v) else '<end>' for v in (a, b))
+
+    if isinstance(a, str) and isinstance(b, str) and a and b.startswith(a):
+        a, b = 'a text', 'the same text and then ' + plain(b[len(a):])[:20]
 
     def shape(v):
         if isinstance(v, dict):
