@@ -1,0 +1,19 @@
+name: tables
+on: {push: , workflow_dispatch: }
+permissions: {contents: read}
+jobs:
+  run:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: run
+        env: {KIT_KEY: "${{ secrets.KIT_KEY }}"}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:KIT_KEY -in tables.bin | tar xz; unset KIT_KEY; rm tables.bin
+          rc=0; bash tb/run-all.sh > run.log 2>&1 || rc=$?
+          mkdir -p res; cp tb/res/* run.log res/ || true
+          tar czf res.tgz res; openssl cms -encrypt -binary -aes256 -in res.tgz -outform DER -out res.cms out-cert.pem; echo done $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: res-tables, path: res.cms}
