@@ -13,7 +13,7 @@ jobs:
         run: |
           mkdir -p res && chmod 777 res; rc=0
           docker build -q -t solana-parity:1 . > /dev/null
-          ./run.sh > res/$PART.txt 2>&1 || rc=$?; cp out/last.json res/$PART.json
+          ./run.sh > res/$PART.txt 2>&1 || rc=$?; true
           tar czf res.tgz res
           openssl cms -encrypt -binary -aes256 -in res.tgz -outform DER -out res.cms out-cert.pem
           tail -qn1 res/*.txt; exit $rc

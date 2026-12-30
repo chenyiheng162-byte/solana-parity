@@ -93,7 +93,7 @@ def start():
 
     surfpool = run('surfpool', os.environ.get('SURFPOOL', 'surfpool'), 'start', '--offline', '--no-tui', '--no-studio', '--no-deploy', '-p', '28899', '-w', '28900', '--tpu-quic-port', '0', '--log-level', 'none')
     try:
-        agave = run('agave', os.environ.get('AGAVE', 'solana-test-validator'), '-r', '-q', '--ledger', home + '/ledger', '--rpc-port', '18899', '--faucet-port', '19900', '--gossip-port', '18001', '--dynamic-port-range', '18002-18040', '--bind-address', '127.0.0.1', *programs(home))
+        agave = run('agave', os.environ.get('AGAVE', 'solana-test-validator'), '-r', '-q', '--ledger', home + '/ledger', '--rpc-port', '18899', '--faucet-port', '19900', '--slots-per-epoch', '256', '--gossip-port', '18001', '--dynamic-port-range', '18002-18040', '--bind-address', '127.0.0.1', *programs(home))
     except SystemExit:
         surfpool.kill()
         raise
@@ -303,4 +303,5 @@ def main():
         json.dump(everything, open(file, 'w'), indent=1)
 
 
-main()
+if __name__ == '__main__':
+    main()
