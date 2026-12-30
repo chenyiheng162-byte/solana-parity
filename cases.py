@@ -202,3 +202,4 @@ def cut_transaction(s, me):
 def too_long(s, me):
     """More than 1232 bytes"""
     return s.sign([memo(b'x' * 1200)], [me]), {'never_lands': True}
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cases_native.py')).read())

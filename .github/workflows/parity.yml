@@ -1,13 +1,22 @@
 name: parity
-on:
-  push:
-  workflow_dispatch:
-permissions:
-  contents: read
+on: {push: , workflow_dispatch: }
+permissions: {contents: read}
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
+    strategy: {fail-fast: false, matrix: {part: [a, b]}}
     steps:
       - uses: actions/checkout@v4
-      - run: ./run.sh
+      - name: run, keep the output closed until each line is judged
+        env: {PART: "${{ matrix.part }}"}
+        run: |
+          mkdir -p res && chmod 777 res; rc=0
+          docker build -q -t solana-parity:1 . > /dev/null
+          ./run.sh > res/$PART.txt 2>&1 || rc=$?; cp out/last.json res/$PART.json
+          tar czf res.tgz res
+          openssl cms -encrypt -binary -aes256 -in res.tgz -outform DER -out res.cms out-cert.pem
+          tail -qn1 res/*.txt; exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "res-${{ matrix.part }}", path: res.cms}

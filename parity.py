@@ -194,11 +194,17 @@ def ask(side, name):
     s = Side(side)
     payer = key(name)
     s.fund(payer.pubkey())
-    out = {}
     tx = CASES[name](s, payer)
     opts = {}
     if isinstance(tx, tuple):
         tx, opts = tx
+    if isinstance(tx, dict):  # Independent transactions with the same options.
+        return {label: observe_tx(s, one, opts) for label, one in tx.items()}
+    return observe_tx(s, tx, opts)
+
+
+def observe_tx(s, tx, opts):
+    side, out = s.name, {}
     raw = enc(tx) if isinstance(tx, T) else tx
     names = {str(tx.message.recent_blockhash): '<blockhash>', str(tx.signatures[0]): '<signature>'} if isinstance(tx, T) else {}
     if not opts.get('no_simulation'):
@@ -217,7 +223,10 @@ def ask(side, name):
             out['transaction'] = {'meta': (t.get('result') or {}).get('meta'), 'version': (t.get('result') or {}).get('version')} if 'result' in t else t
     for a in opts.get('look', []):
         v = rpc(side, 'getAccountInfo', [str(a), {'encoding': 'base64', 'commitment': 'confirmed'}])
-        out['account ' + str(a)[:8]] = (v.get('result') or v).get('value') if 'result' in v else v
+        account = (v.get('result') or v).get('value') if 'result' in v else v
+        if account and 'error' not in account and 'account_view' in opts:
+            account = opts['account_view'](a, account)
+        out['account ' + str(a)[:8]] = account
     return tidy(out, names, rents(side))
 
 
@@ -232,7 +241,7 @@ FOUND = [
     (1, 'an already processed transaction is simulated again', lambda n, p, a, b: n == 'sent_twice' and p.startswith('simulate.')),
     (2, 'broken compute budget instructions are not refused at the door', lambda n, p, a, b: n in ('limit_twice', 'budget_garbage') and p.split('.')[0] in ('landed', 'preflight', 'send', 'simulate')),
     (3, 'a missing lookup table has another error code', lambda n, p, a, b: n == 'table_missing'),
-    (4, 'logs are appended to the error message of a failed preflight', lambda n, p, a, b: p == 'preflight.error.message' and str(b).startswith(str(a) + ': ') and ' log messages:' in str(b)),
+    (4, 'logs are appended to the error message of a failed preflight', lambda n, p, a, b: p.split('.')[-3:] == ['preflight', 'error', 'message'] and str(b).startswith(str(a) + ': ') and ' log messages:' in str(b)),
     (5, '[] instead of null when nothing was executed', lambda n, p, a, b: a is None and b == [] and p.split('.')[-1] in ('innerInstructions', 'logMessages')),
     (6, 'uiAmount of zero tokens is 0.0 instead of null', lambda n, p, a, b: p.endswith('uiAmount') and a is None and b == 0),
     (7, 'skipPreflight refuses a wrong signature', lambda n, p, a, b: n == 'bad_signature' and p.split('.')[0] in ('landed', 'send')),
