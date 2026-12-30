@@ -142,7 +142,7 @@ def source(tx, name, about='', with_setup=True, look=True):
     """The case for cases.py. This text is what runs."""
     out = ['@case', f'def {name}(s, me):', f'    """{about or name}"""']
     if names(tx):
-        out.append(f"    {', '.join(names(tx))} = (key('{name} ' + n) for n in {' '.join(names(tx))!r}.split())")
+        out.append(f"    {', '.join(names(tx))} = " + (f"(key('{name} ' + n) for n in {' '.join(names(tx))!r}.split())" if len(names(tx)) > 1 else f"key('{name} {names(tx)[0]}')"))
     for ixs, who in setup(tx) if with_setup else []:
         out.append('    s.do([\n        ' + ',\n        '.join(ixs) + f"\n    ], [{', '.join(who)}])")
     who = ['me'] + sorted({r for ix in tx['ixs'] for r, s, _ in ix['accounts'] if s and r in KEYS})
