@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Invent transactions, send them to both chains, and make every new difference as small as it gets.
 
-  ./fuzz.sh SEED              600 transactions, then the shrinking, about ten minutes in all
+  ./fuzz.sh SEED              1000 transactions, then the shrinking, ten minutes at most
   ./fuzz.sh SEED --count N --minutes M
   ./fuzz.sh SEED --forget 2,5     act as if numbers 2 and 5 of NOTES.md were not known
 
@@ -116,7 +116,7 @@ def setup(tx, payer='me'):
         roles.append('mint')
     mint = lambda name, boss: [f"create({payer}.pubkey(), {name}.pubkey(), 3_000_000, 82, TOKEN)", f"I(TOKEN, u8(20) + u8(6) + bytes({boss}.pubkey()) + b'\\1' + bytes({boss}.pubkey()), [M({name}.pubkey(), False, True)])"]
     account = lambda name, of, boss: [f'create({payer}.pubkey(), {name}.pubkey(), 3_000_000, 165, TOKEN)', f'I(TOKEN, u8(18) + bytes({boss}.pubkey()), [M({name}.pubkey(), False, True), M({of}.pubkey(), False, False)])']
-    first = [f'transfer({payer}.pubkey(), friend.pubkey(), 10_000_000)'] if 'friend' in roles else []
+    first = [f'transfer({payer}.pubkey(), friend.pubkey(), 10_000_000)'] if 'friend' in roles or 'yours' in roles else []
     if 'mint' in roles:
         first += mint('mint', 'me')
     if 'mine' in roles:
@@ -131,16 +131,20 @@ def setup(tx, payer='me'):
     return out
 
 
-names = lambda tx: used(tx) + [r for r in ('mint', 'friend') if r not in used(tx) and {'mine', 'yours'} & {*used(tx)}] + (['stray_mint'] if 'stray' in used(tx) else [])
+def names(tx):
+    """The keys a case needs: a token account brings its mint and its owner"""
+    roles = used(tx)
+    more = [('mint', {'mine', 'yours'}), ('friend', {'yours'}), ('stray_mint', {'stray'})]
+    return roles + [r for r, why in more if r not in roles and why & {*roles}]
 
 
 def source(tx, name, about='', with_setup=True, look=True):
     """The case for cases.py. This text is what runs."""
     out = ['@case', f'def {name}(s, me):', f'    """{about or name}"""']
     if names(tx):
-        out.append(f"    {', '.join(names(tx))} = " + ', '.join(f"key('{name} {r}')" for r in names(tx)))
+        out.append(f"    {', '.join(names(tx))} = (key('{name} ' + n) for n in {' '.join(names(tx))!r}.split())")
     for ixs, who in setup(tx) if with_setup else []:
-        out.append(f"    s.do([{', '.join(ixs)}], [{', '.join(who)}])")
+        out.append('    s.do([\n        ' + ',\n        '.join(ixs) + f"\n    ], [{', '.join(who)}])")
     who = ['me'] + sorted({r for ix in tx['ixs'] for r, s, _ in ix['accounts'] if s and r in KEYS})
     out.append('    t = s.sign([\n        ' + ',\n        '.join(code(ix) for ix in tx['ixs']) + f'\n    ], [{", ".join(who)}]' + (', v0=True' if tx.get('v0') else '') + ')')
     if tx.get('bad_signature'):
@@ -378,7 +382,7 @@ def differences(tx, got, forget=()):
 
 def plain(x):
     """A text without what changes from one transaction to the next"""
-    x = x if isinstance(x, str) else re.sub(r'(InstructionError": \[)\d+', r'\1#', json.dumps(x))
+    x = x if isinstance(x, str) else re.sub(r'(InstructionError": \[|DuplicateInstruction": |_index": )\d+', r'\1#', json.dumps(x))
     x = re.sub(r'[1-9A-HJ-NP-Za-km-z]{32,}', '@', x)
     return x if '"' in x else re.sub(r'\d+', '#', x)
 
@@ -452,7 +456,7 @@ shrink.runs = 0
 def main():
     p = argparse.ArgumentParser(prog='fuzz.sh')
     p.add_argument('seed', type=int)
-    p.add_argument('--count', type=int, default=600)
+    p.add_argument('--count', type=int, default=1000)
     p.add_argument('--minutes', type=float, default=9)
     p.add_argument('--forget', default='', help='numbers of NOTES.md to act as if unknown, 2,5')
     p.add_argument('--json', default=None)
@@ -467,7 +471,7 @@ def main():
         for side in SIDES:
             Side(side).fund(BANK.pubkey(), 500 * 10**9)
         choice, done, known, new, broke, outcome = Choice(o.seed), [], Counter(), {}, [], Counter()
-        while len(done) < o.count and time.time() < began + o.minutes * 60 * .6:
+        while len(done) < o.count and time.time() < began + o.minutes * 60 * .7:
             batch = [choice.next() for _ in range(min(BATCH, o.count - len(done)))]
             said = run(pool, [(f'fuzz_{o.seed}_{len(done) + i}', tx) for i, tx in enumerate(batch)])
             for tx, got in zip(batch, said):
