@@ -648,3 +648,65 @@ def tokens_nontransferable(s, me):
 def tokens_reuse(s, me):
     """Close and recreate one address under another mint, owner and precision."""
     return tk_views(s, me, 'reuse')
+
+
+@case
+def tokens_largest_tie(s, me):
+    """Select 19 of 22 tied Token accounts below a single larger balance."""
+    payer = me.pubkey()
+
+    def new(role):
+        return key(f'tokens/{payer}/{TOKEN}/{role}')
+
+    mint_key = new('mint')
+    mint = mint_key.pubkey()
+    tokens_setup(s, [
+        create(payer, mint, s.rent(82), 82, TOKEN),
+        I(TOKEN, bytes([20, 2]) + bytes(payer) + u8(0), [tk_write(mint)]),
+    ], [me, mint_key])
+
+    def issue(address):
+        return I(TOKEN, u8(7) + u64(100), [tk_write(mint), tk_write(address), tk_sign(payer)])
+
+    accounts = [new(f'account/{i}') for i in range(23)]
+    rent = s.rent(165)
+    for start in range(0, len(accounts), 4):
+        batch = accounts[start:start + 4]
+        ixs = []
+        for i, account in enumerate(batch, start):
+            address = account.pubkey()
+            owner = new(f'owner/{i}').pubkey()
+            ixs.extend([create(payer, address, rent, 165, TOKEN),
+                        I(TOKEN, u8(18) + bytes(owner), [tk_write(address), tk_read(mint)]),
+                        issue(address)])
+        tokens_setup(s, ixs, [me, *batch])
+
+    # The final MintTo breaks the tie for one account. Agave compares raw Pubkeys.
+    leader = accounts[-1].pubkey()
+    balances = {a.pubkey(): 100 for a in accounts}
+    balances[leader] = 200
+    ranked = sorted(balances, key=lambda a: (balances[a], bytes(a)), reverse=True)
+    expected = list(map(str, ranked[:20]))
+
+    def observe(side, sig, out):
+        method = 'getTokenLargestAccounts'
+        reply = rpc(side.name, method, [str(mint), {'commitment': 'confirmed'}])
+        rows = reply['result']['value']
+        order = [row['address'] for row in rows]
+        if len(order) != 20 or len(set(order)) != 20:
+            raise AssertionError(f'{side.name} {method}: expected 20 distinct accounts, '
+                                 f'got {len(order)} rows with {len(set(order))} addresses')
+        if side.name == 'agave':
+            for rank, (want, got) in enumerate(zip(expected, order), 1):
+                if want != got:
+                    raise AssertionError(f'Agave {method} rank {rank}: expected {want}, got {got}')
+        if order[0] != str(leader):
+            raise AssertionError(f'{side.name} {method}: expected {leader} first, got {order[0]}')
+        for row in rows:
+            amount = balances.get(P.from_string(row['address']))
+            if amount is None or row['amount'] != str(amount):
+                raise AssertionError(f'{side.name} {method}: unexpected account or balance {row}')
+        out['members ' + method] = sorted(order)
+        out['order ' + method] = order
+
+    return s.sign([issue(leader)], [me]), {'observe': observe}

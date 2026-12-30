@@ -4,6 +4,7 @@ import base64
 import json
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from heapq import nlargest
 from pathlib import Path
 from struct import pack
 from types import SimpleNamespace
@@ -694,7 +695,99 @@ def check_new(tx, plan, responses, after):
             assert p.number('tokens_simulation', diff) is None, diff
 
 
+def check_largest_tie(name, epoch):
+    offline = Offline(name, 'largest_tie', [], epoch)
+    vm, payer = offline.vm, offline.payer.pubkey()
+    side = p.Side(offline)
+    side.blockhash = vm.latest_blockhash
+    side.rent = vm.minimum_balance_for_rent_exemption
+    side.wait = offline.wait
+
+    def address(role):
+        return p.key(f'tokens/{payer}/{p.TOKEN}/{role}').pubkey()
+
+    def create(key, size):
+        return p.SYS, pack('<IQQ32s', 0, side.rent(size), size, bytes(p.TOKEN)), [payer, key]
+
+    mint = address('mint')
+    accounts = [address(f'account/{i}') for i in range(23)]
+    owners = [address(f'owner/{i}') for i in range(23)]
+    offline.pending.append(SimpleNamespace(setup=[
+        create(mint, 82), (p.TOKEN, pack('<BB32sB', 20, 2, bytes(payer), 0), [mint])]))
+    batches = []
+    for i, (account, owner) in enumerate(zip(accounts, owners)):
+        if i % 4 == 0:
+            batches.append([])
+        batches[-1].extend([create(account, 165),
+                            (p.TOKEN, pack('<B32s', 18, bytes(owner)), [account, mint]),
+                            (p.TOKEN, pack('<BQ', 7, 100), [mint, account, payer])])
+    offline.pending.extend(SimpleNamespace(setup=batch) for batch in batches)
+    tx, options = p.CASES[name](side, offline.payer)
+    assert not offline.pending
+    offline.check_wire(tx, [(p.TOKEN, pack('<BQ', 7, 100), [mint, accounts[-1], payer])])
+    sim = vm.simulate_transaction(tx)
+    result = vm.send_transaction(tx)
+    for r in (sim, result):
+        assert not isinstance(r, FailedTransactionMetadata), r
+    assert sim.meta().logs() == result.logs() and not any(result.inner_instructions())
+
+    # Derive the reference ranking from executed account data, independently of the case.
+    state = Mint.from_bytes(vm.get_account(mint).data)
+    assert state.supply == 2400 and state.decimals == 2
+    balances = {}
+    for a, owner in zip(accounts, owners):
+        token = TokenAccount.from_bytes(vm.get_account(a).data)
+        assert token.mint == mint and token.owner == owner and token.state == TokenAccountState.Initialized
+        balances[a] = token.amount
+    assert len(set(owners)) == len(balances) == 23
+    assert list(balances.values()) == [100] * 22 + [200]
+    top = nlargest(20, balances, key=lambda a: (balances[a], bytes(a)))
+    assert set(top) != set(nlargest(20, balances, key=lambda a: (balances[a], str(a))))
+    rows = [dict(address=str(a), **offline.amount(balances[a])) for a in top]
+
+    def observe(side_name, values):
+        # Offline RPC dispatches through side.name.rpc. Preserve the real side name check.
+        class Fixture(str):
+            def rpc(self, method, params):
+                assert method == 'getTokenLargestAccounts' and params == [str(mint), {'commitment': 'confirmed'}]
+                return {'result': {'value': deepcopy(values)}}
+
+        out = {}
+        options['observe'](p.Side(Fixture(side_name)), str(tx.signatures[0]), out)
+        return p.tidy(out, {}, {})
+
+    def expect_failure(side_name, values, reason):
+        try:
+            observe(side_name, values)
+        except AssertionError as error:
+            assert reason in str(error), error
+        else:
+            raise AssertionError(f'{side_name} accepted an incorrect top 20')
+
+    members, order = 'members getTokenLargestAccounts', 'order getTokenLargestAccounts'
+    baseline = observe('agave', rows)
+    assert baseline == {members: sorted(map(str, top)), order: list(map(str, top))}
+    assert observe('surfpool', rows) == baseline
+    swapped = rows[:1] + rows[:0:-1]
+    other = next(a for a in accounts if a not in top)
+    replaced = rows[:-1] + [dict(rows[-1], address=str(other))]
+    for changed, paths in [(swapped, {order}), (replaced, {members, order})]:
+        diffs = list(p.diff(baseline, observe('surfpool', changed)))
+        assert {d[0].split('[')[0] for d in diffs} == paths
+        assert all(p.number(name, d) is None for d in diffs)
+        expect_failure('agave', changed, 'Agave getTokenLargestAccounts rank')
+    for side_name in ('agave', 'surfpool'):
+        expect_failure(side_name, rows[:-1], '20 distinct accounts')
+        expect_failure(side_name, rows[:-1] + [rows[1]], '20 distinct accounts')
+        expect_failure(side_name, rows[:-1] + [dict(rows[-1], amount='101')], 'unexpected account or balance')
+    return offline.count, 0, result.logs(), [], [mint, *accounts, *owners], baseline
+
+
 def check(name):
+    if name == 'tokens_largest_tie':
+        first = check_largest_tie(name, 0)
+        assert first == check_largest_tie(name, 7)
+        return first
     action = name.removeprefix('tokens_')
     programs = [p.TOKEN, p.T22] if action in BOTH else [p.T22 if action.startswith('22_') or action in EXT else p.TOKEN]
     action = action.removeprefix('22_')
@@ -711,7 +804,7 @@ def check(name):
 
 def main():
     names = [n for n in p.CASES if n.startswith('tokens_')]
-    assert set(names) == {'tokens_' + n for n in BOTH | SPLIT | EXT} | {'tokens_22_' + n for n in SPLIT}
+    assert set(names) == {'tokens_' + n for n in BOTH | SPLIT | EXT | {'largest_tie'}} | {'tokens_22_' + n for n in SPLIT}
     keys = set()
     outer = inner = failed = 0
     with ThreadPoolExecutor(8) as pool:
