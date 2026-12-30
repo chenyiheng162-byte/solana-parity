@@ -218,6 +218,8 @@ def ask(side, name):
     for a in opts.get('look', []):
         v = rpc(side, 'getAccountInfo', [str(a), {'encoding': 'base64', 'commitment': 'confirmed'}])
         out['account ' + str(a)[:8]] = (v.get('result') or v).get('value') if 'result' in v else v
+    if 'observe' in opts:
+        opts['observe'](s, sig if out.get('landed') else None, out)
     return tidy(out, names, rents(side))
 
 
