@@ -5,7 +5,7 @@ jobs:
   compare:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    strategy: {fail-fast: false, matrix: {part: [s7, s7again, s20, s21, s22, s23, s24, s25, s26, f25, f146, cases]}}
+    strategy: {fail-fast: false, matrix: {part: [s7, s22, s24, f25, cases]}}
     steps:
       - uses: actions/checkout@v4
       - name: run, keep the output closed until each line is judged

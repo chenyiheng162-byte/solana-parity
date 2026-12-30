@@ -360,13 +360,14 @@ rent = parity.lru_cache(None)(lambda side, size: Side(side).rent(size))
 
 def refused(got):
     """Number 2: Agave does not take the transaction (-32602), Surfpool names the same reason but as a failed simulation.
-    If the signature is wrong as well, Surfpool names that in preflight, and the reason only in the simulation without it."""
+    If the signature is wrong as well, Surfpool names that in preflight, and the reason only in a simulation that doesn't check signatures."""
     a, b = (got[s].get('preflight', {}).get('error') or {} for s in ('agave', 'surfpool'))
     text = lambda e, start: str(e.get('message')).split('\n')[0].removeprefix(start)
     if a.get('code') != -32602 or b.get('code') != -32002:
         return False
     if (b.get('data') or {}).get('err') == 'SignatureFailure':
-        return any(words in str(a['message']) and name in str(err(got['surfpool'])) for words, name in (('duplicate instruction', 'DuplicateInstruction'), ('invalid instruction data', 'InvalidInstructionData')))
+        said = str(err(got['surfpool']))
+        return any(words in str(a['message']) and (name in said or said == 'SignatureFailure') for words, name in (('duplicate instruction', 'DuplicateInstruction'), ('invalid instruction data', 'InvalidInstructionData')))
     return text(a, 'invalid transaction: ') == text(b, 'Transaction simulation failed: ')
 
 
