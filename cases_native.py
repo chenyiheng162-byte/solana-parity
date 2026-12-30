@@ -301,9 +301,12 @@ N_SYSVARS = {name: P.from_string(a) for name, a in {
 
 @case
 def native_sysvar_others(s, me):
-    """Read the eight sysvars that native_sysvar_read leaves out: is it there, whose is it, how long is it."""
+    """Read the eight sysvars that native_sysvar_read leaves out: is it there, whose is it, how long is it, and the number in the two that hold just one."""
     def view(a, v):
-        return {k: v[k] for k in ('owner', 'executable', 'space')}
+        out = {k: v[k] for k in ('owner', 'executable', 'space')}
+        if a in (N_SYSVARS['fees'], N_SYSVARS['restart']):
+            out['number'] = struct.unpack('<Q', base64.b64decode(v['data'][0]))[0]
+        return out
     return s.sign([memo(b'sysvars')], [me]), {'look': [*N_SYSVARS.values()], 'account_view': view}
 
 
