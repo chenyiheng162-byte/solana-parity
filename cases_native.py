@@ -152,10 +152,7 @@ def n_stake_look(s, *addresses):
     rent = s.rent(N_STAKE_SIZE)
 
     def view(a, v):
-        data = base64.b64decode(v['data'][0])
-        # StakeStateV2::Initialized and ::Stake start with Meta.rent_exempt_reserve.
-        if data[:4] in (u32(1), u32(2)) and data[4:12] == u64(rent):
-            v = {**v, 'data': [data[:4].hex(), '<rent of 200>', data[12:].hex()]}
+        # The reserve inside the data is a constant of the stake program, 2282880 on both sides, whatever the rent is.
         v = dict(v)
         v['aboveRent'] = v.pop('lamports') - rent
         return v
@@ -276,6 +273,77 @@ def native_sysvar_read(s, me):
             return out
         return {**out, 'data': data.hex()}
     return s.sign([memo(b'sysvars')], [me]), {'look': [CLOCK, RENT, N_SCHEDULE], 'account_view': view}
+
+
+def n_parsed(s, a):
+    """What jsonParsed makes of an account"""
+    v = (rpc(s.name, 'getAccountInfo', [str(a), {'encoding': 'jsonParsed', 'commitment': 'confirmed'}]).get('result') or {}).get('value')
+    return v and v['data']
+
+
+@case
+def native_stake_parsed(s, me):
+    """Read a delegated stake account and its vote account as jsonParsed."""
+    tx, opts = n_delegate(s, me, measure=True)
+    stake, vote = opts['look'][0], native_key(me, 'vote').pubkey()
+
+    def view(a, v):
+        return {'parsed': n_parsed(s, a), 'minimum': rpc(s.name, 'getStakeMinimumDelegation').get('result', {}).get('value')}
+    return tx, {'look': [stake, vote], 'account_view': view}
+
+
+N_SYSVARS = {name: P.from_string(a) for name, a in {
+    'history': 'SysvarStakeHistory1111111111111111111111111', 'hashes': 'SysvarS1otHashes111111111111111111111111111',
+    'slots': 'SysvarS1otHistory11111111111111111111111111', 'recent': 'SysvarRecentB1ockHashes11111111111111111111',
+    'rewards': 'SysvarEpochRewards1111111111111111111111111', 'restart': 'SysvarLastRestartS1ot1111111111111111111111',
+    'fees': 'SysvarFees111111111111111111111111111111111', 'instructions': 'Sysvar1nstructions1111111111111111111111111'}.items()}
+
+
+@case
+def native_sysvar_others(s, me):
+    """Read the eight sysvars that native_sysvar_read leaves out: is it there, whose is it, how long is it."""
+    def view(a, v):
+        return {k: v[k] for k in ('owner', 'executable', 'space')}
+    return s.sign([memo(b'sysvars')], [me]), {'look': [*N_SYSVARS.values()], 'account_view': view}
+
+
+@case
+def native_sysvar_parsed(s, me):
+    """The same sysvars and Clock, Rent and EpochSchedule as jsonParsed: which fields there are."""
+    def view(a, v):
+        d = n_parsed(s, a)
+        if not isinstance(d, dict):
+            return 'not parsed'
+        info = d['parsed'].get('info')
+        info = info[0] if isinstance(info, list) and info else info
+        return {'program': d['program'], 'type': d['parsed'].get('type'), 'fields': sorted(info) if isinstance(info, dict) else type(info).__name__}
+    return s.sign([memo(b'sysvars')], [me]), {'look': [CLOCK, RENT, N_SCHEDULE, *N_SYSVARS.values()], 'account_view': view}
+
+
+@case
+def native_sysvar_content(s, me):
+    """Clock, SlotHashes, SlotHistory and RecentBlockhashes against what RPC says about slot, epoch, time and blockhash."""
+    def near(n, most):
+        return 'near' if abs(n) <= most else 'behind' if n < 0 else 'ahead'
+
+    def view(a, v):
+        data = base64.b64decode(v['data'][0])
+        slot = rpc(s.name, 'getSlot', [{'commitment': 'confirmed'}])['result']
+        if a == CLOCK:
+            at, _, epoch, leader, now = struct.unpack('<QqQQq', data)
+            info = rpc(s.name, 'getEpochInfo', [{'commitment': 'confirmed'}])['result']
+            return {'slot': near(at - slot, 4), 'epoch': epoch - info['epoch'], 'leader schedule': leader - epoch, 'time': near(now - time.time(), 15)}
+        if a == N_SYSVARS['hashes']:
+            count = struct.unpack_from('<Q', data)[0]
+            heads = [struct.unpack_from('<Q', data, 8 + 40 * i)[0] for i in range(count)]
+            return {'newest': near(heads[0] - slot, 4), 'newest first': heads == sorted(heads, reverse=True), 'none twice': len({*heads}) == count, 'more than one': count > 1}
+        if a == N_SYSVARS['slots']:
+            return {'next slot': near(struct.unpack_from('<Q', data, len(data) - 8)[0] - slot, 5)}
+        count = struct.unpack_from('<Q', data)[0]
+        first = str(Hash(data[8:40])) if count else None
+        ok = [rpc(s.name, 'isBlockhashValid', [first, {'commitment': c}])['result']['value'] for c in ('processed', 'confirmed')] if first else None
+        return {'more than one': count > 1, 'newest is valid': ok, 'fee': struct.unpack_from('<Q', data, 40)[0] if count else None}
+    return s.sign([memo(b'sysvars')], [me]), {'look': [CLOCK, N_SYSVARS['hashes'], N_SYSVARS['slots'], N_SYSVARS['recent']], 'account_view': view}
 
 
 @case
