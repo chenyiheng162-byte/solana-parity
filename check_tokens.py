@@ -3,6 +3,7 @@
 import base64
 import json
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
 from struct import pack
 from types import SimpleNamespace
@@ -30,6 +31,9 @@ p = SimpleNamespace(**ns)
 BOTH = {'mint', 'close_empty', 'delegate'}
 SPLIT = {'frozen', 'close_full', 'over', 'revoked', 'wrong_mint', 'decimals'}
 EXT = {'fee', 'wrong_fee', 'withdraw', 'no_memo', 'memo', 'default_frozen', 'default_thaw', 'scaled', 'permanent'}
+SCANS = {'reads', 'reads_zero', 'future', 'active', 'interest_zero', 'interest'}
+VIEWS = SCANS | {'simulation', 'group', 'nontransferable', 'reuse'}
+EXT.update(VIEWS)
 ERRORS = dict(frozen=17, close_full=11, over=1, revoked=4, wrong_mint=4, decimals=18,
               wrong_fee=32, no_memo=36, default_frozen=17)
 STEPS = dict(mint='ata issue', frozen='freeze pay', close_full='burn close',
@@ -38,6 +42,13 @@ STEPS = dict(mint='ata issue', frozen='freeze pay', close_full='burn close',
              fee='fee', wrong_fee='ata wrong_fee', withdraw='harvest withdraw',
              no_memo='pay', memo='require memo pay', default_frozen='pay',
              default_thaw='reset unfreeze pay', permanent='change spend burn_delegate', scaled='update approve pay')
+
+
+STEPS.update(reads='approve approve_dst', reads_zero='burn_all approve approve_dst',
+             future='later pay approve approve_dst', active='update pay approve approve_dst',
+             interest_zero='pay approve approve_dst', interest='pay approve approve_dst',
+             simulation='ata fee', group='redirect', nontransferable='more',
+             reuse='burn_all refund create_src recreate reissue')
 
 
 def failure(action):
@@ -63,21 +74,24 @@ class Plan:
         self.delegate = d = address('delegate')
         self.recipient = r = address('recipient')
         self.refund = f = address('refund')
-        holder = r if action == 'wrong_fee' else owner
+        self.other = other = address('other')
+        holder = r if action in ('wrong_fee', 'simulation') else owner
         ata = p.P.find_program_address([bytes(holder), bytes(program), bytes(m)], p.ATA)[0]
         self.src = a = ata if action == 'mint' else address('source')
-        self.dst = b = ata if action == 'wrong_fee' else address('destination')
-        self.fee = program == p.T22 and action in ('fee', 'wrong_fee', 'withdraw', 'mint', 'close_full', 'decimals')
-        self.permanent = program == p.T22 and action in ('wrong_mint', 'permanent')
-        self.scaled = program == p.T22 and action in ('over', 'scaled')
+        self.dst = b = ata if action in ('wrong_fee', 'simulation') else address('destination')
+        self.fee = program == p.T22 and action in ('fee', 'wrong_fee', 'withdraw', 'mint', 'close_full', 'decimals', 'simulation', 'reads', 'reads_zero')
+        self.permanent = program == p.T22 and action in ('wrong_mint', 'permanent', 'group')
+        self.scaled = program == p.T22 and action in ('over', 'scaled', 'future', 'active')
         default = action.startswith('default_')
         required = action in ('memo', 'no_memo')
-        self.has_dst = action not in ('mint', 'wrong_mint', 'close_full', 'close_empty')
+        self.has_dst = action not in ('mint', 'wrong_mint', 'close_full', 'close_empty', 'group', 'nontransferable', 'reuse')
         rent = vm.minimum_balance_for_rent_exemption
         mint_size = 82
         if self.fee or self.permanent or self.scaled or default:
             mint_size = 166 + 4 + (108 if self.fee else 32 if self.permanent else 56 if self.scaled else 1)
-        src_size = 178 if self.fee else 165
+        self.rate = 500 if action == 'interest' else 0
+        mint_size = dict(group=270, nontransferable=170, interest=222, interest_zero=222).get(action, mint_size)
+        src_size = 178 if self.fee else 174 if action == 'nontransferable' else 165
         dst_size = 178 if self.fee else 171 if required else 165
         self.ata_size = 165 if program == p.TOKEN else 182
 
@@ -89,6 +103,19 @@ class Plan:
 
         checked = pack('<BQB', 12, 301, 2)
         ops = {
+            'later': token(pack('<BBdq', 43, 1, 3, 4102444800), m, owner),
+            'interest': token(pack('<BB32sh', 33, 0, bytes(owner), self.rate), m),
+            'approve_dst': token(pack('<BQ', 4, 400), b, d, owner),
+            'pointer': token(pack('<BB32s32s', 40, 0, bytes(owner), bytes(m)), m),
+            'redirect': token(pack('<BB32s', 40, 1, bytes(r)), m, owner),
+            'restrict': token(b'\x20', m),
+            'immutable': token(b'\x16', a),
+            'more': token(pack('<BQ', 7, 100), m, a, owner),
+            'second': create(other, 82),
+            'init_other': token(pack('<BB32sB', 20, 3, bytes(owner), 0), other),
+            'refund': token(b'\x09', a, owner, owner),
+            'recreate': token(pack('<B32s', 18, bytes(r)), a, other),
+            'reissue': token(pack('<BQ', 7, 789), other, a, owner),
             'create_mint': create(m, mint_size),
             'configure': token(pack('<BBB32sB32sHQ', 26, 0, 1, bytes(owner), 1, bytes(owner), 250, 50), m),
             'permanent': token(pack('<B32s', 35, bytes(d)), m),
@@ -101,7 +128,7 @@ class Plan:
             'create_src': create(a, src_size),
             'source': token(pack('<B32s', 18, bytes(owner)), a, m),
             'create_dst': create(b, dst_size),
-            'destination': token(pack('<B32s', 18, bytes(r)), b, m),
+            'destination': token(pack('<B32s', 18, bytes(owner if action in SCANS else r)), b, m),
             'require': token(bytes.fromhex('1e00'), b, r),
             'fund': (p.SYS, pack('<IQ', 2, rent(self.ata_size)), [owner, ata]),
             'ata': (p.ATA, b'\x01', [owner, ata, holder, m, p.SYS, program]),
@@ -127,6 +154,12 @@ class Plan:
             'memo': (p.MEMO, b'invoice 17', []),
         }
         steps = ['create_mint']
+        if action == 'group':
+            steps.append('pointer')
+        if action == 'nontransferable':
+            steps.append('restrict')
+        if action.startswith('interest'):
+            steps.append('interest')
         if self.fee:
             steps.append('configure')
         if self.permanent:
@@ -139,11 +172,16 @@ class Plan:
         if action == 'mint':
             steps.append('fund')
         else:
-            steps.extend(['create_src', 'source'])
+            if action == 'reuse':
+                steps.extend(['second', 'init_other'])
+            steps.append('create_src')
+            if action == 'nontransferable':
+                steps.append('immutable')
+            steps.append('source')
             if default:
                 steps.append('thaw')
             steps.append('issue')
-            if action == 'wrong_fee':
+            if action in ('wrong_fee', 'simulation'):
                 steps.append('fund')
             elif self.has_dst:
                 steps.extend(['create_dst', 'destination'])
@@ -169,16 +207,28 @@ class Plan:
         mint = Mint.from_bytes(raw[:82])
         assert mint.decimals == 2 and mint.mint_authority == mint.freeze_authority == self.owner
         supply = 12345
-        if (action == 'close_empty' and after) or (action == 'mint' and not after):
+        if (action in ('close_empty', 'reads_zero', 'reuse') and after) or (action == 'mint' and not after):
             supply = 0
         if after and action == 'permanent':
             supply -= 345
+        if action == 'nontransferable' and after:
+            supply += 100
         assert mint.supply == supply
         if self.permanent:
-            assert raw[166:] == pack('<HH32s', 12, 32, bytes(self.delegate))
+            prefix = b''
+            if action == 'group':
+                target = self.recipient if after else self.mint
+                prefix = pack('<HH32s32s', 20, 64, bytes(self.owner), bytes(target))
+            assert raw[166:] == prefix + pack('<HH32s', 12, 32, bytes(self.delegate))
+        if action == 'nontransferable':
+            assert raw[166:] == pack('<HH', 9, 0)
+        if action.startswith('interest'):
+            now = vm.get_clock().unix_timestamp
+            assert raw[166:] == pack('<HH32sqhqh', 10, 52, bytes(self.owner), now, self.rate, now, self.rate)
         if self.scaled:
-            factor = 3 if action == 'scaled' and after else 2
-            assert raw[166:] == pack('<HH32sdqd', 25, 56, bytes(self.owner), factor, 0, factor)
+            factor = 3 if action in ('scaled', 'active') and after else 2
+            when = 4102444800 if action == 'future' and after else 0
+            assert raw[166:] == pack('<HH32sdqd', 25, 56, bytes(self.owner), factor, when, 3 if when else factor)
         if self.fee:
             schedule = pack('<QQH', vm.get_clock().epoch, 50, 250)
             assert raw[166:] == pack('<HH32s32sQ', 1, 108, bytes(self.owner), bytes(self.owner), 0) + schedule * 2
@@ -203,29 +253,41 @@ class Plan:
             immutable = pack('<HH', 7, 0) if action == 'mint' else b''
             assert source[166:] == immutable + pack('<HHQ', 2, 8, 0)
         src = TokenAccount.from_bytes(source[:165])
+        if action == 'nontransferable':
+            assert source[166:] == pack('<HHHH', 7, 0, 13, 0)
+        if action == 'reuse':
+            other = Mint.from_bytes(data(self.other))
+            assert other.decimals == 3 and other.supply == (789 if after else 0)
+            if after:
+                assert src.mint == self.other and src.owner == self.recipient and src.amount == 789
+                assert src.state == TokenAccountState.Initialized and src.delegate is None
+                return
         owner = self.recipient if after and action == 'permanent' else self.owner
         assert src.mint == self.mint and src.owner == owner
         assert src.state == TokenAccountState.Initialized
         allowance = 400 if action in ('over', 'revoked') else 0
-        if after and action in ('delegate', 'scaled'):
+        if after and action in SCANS | {'delegate', 'scaled'}:
             allowance = 99 if action == 'delegate' else 400
         assert src.delegated_amount == allowance and src.delegate == (self.delegate if allowance else None)
         received = withheld = 0
-        if action == 'wrong_fee':
+        if action == 'wrong_fee' or (action == 'simulation' and not after):
             prefunded(self.dst)
         elif self.has_dst:
             dest = data(self.dst)
             dst = TokenAccount.from_bytes(dest[:165])
-            assert dst.owner == self.recipient and dst.mint == self.mint
+            assert dst.owner == (self.owner if action in SCANS else self.recipient) and dst.mint == self.mint
+            if action in SCANS:
+                assert dst.delegated_amount == allowance and dst.delegate == src.delegate
             frozen = action == 'default_frozen' or (action == 'default_thaw' and not after)
             assert dst.state == (TokenAccountState.Frozen if frozen else TokenAccountState.Initialized)
-            if after and action in ('delegate', 'memo', 'default_thaw', 'permanent', 'scaled'):
+            if after and action in ('delegate', 'memo', 'default_thaw', 'permanent', 'scaled', 'future', 'active', 'interest', 'interest_zero'):
                 received = 301
-            if action == 'withdraw' or (after and action == 'fee'):
+            if action == 'withdraw' or (after and action in ('fee', 'simulation')):
                 received = 975
                 withheld = 0 if after and action == 'withdraw' else 26
             if self.fee:
-                assert dest[166:] == pack('<HHQ', 2, 8, withheld)
+                prefix = pack('<HH', 7, 0) if action == 'simulation' else b''
+                assert dest[166:] == prefix + pack('<HHQ', 2, 8, withheld)
             if action == 'no_memo' or (action == 'memo' and after):
                 assert dest[166:] == pack('<HHB', 8, 1, 1)
             elif action == 'memo':
@@ -251,6 +313,9 @@ class Offline:
         self.plans = [Plan(vm, self.payer.pubkey(), program, action) for program in programs]
         self.pending = list(self.plans)
         self.count = 0
+        self.action = action
+        self.simulated = {}
+        self.responses = {}
 
     def check_wire(self, tx, expected):
         assert len(bytes(tx)) <= 1232 and all(tx.verify_with_results())
@@ -275,7 +340,7 @@ class Offline:
                 if tag == 12 or data[:2] == bytes([26, 1]):
                     writable.add(keys[2])
                 if tag in (4, 5, 6, 7, 8, 9, 10, 11, 12, 30) or (tag, data[1:2]) in (
-                        (26, b'\x01'), (26, b'\x02'), (28, b'\x01'), (43, b'\x01')):
+                        (26, b'\x01'), (26, b'\x02'), (28, b'\x01'), (43, b'\x01'), (40, b'\x01')):
                     signers.add(keys[-1])
         h, keys = msg.header, msg.account_keys
         n = h.num_required_signatures
@@ -284,6 +349,8 @@ class Offline:
         self.count += len(actual)
 
     def rpc(self, method, params=None):
+        if method == 'simulateTransaction':
+            return self.simulation_reply(params)
         if method == 'getEpochSchedule':
             return {'result': json.loads(self.schedule.to_json())}
         assert method == 'sendTransaction', method
@@ -297,6 +364,213 @@ class Offline:
     def wait(self, sig):
         assert sig == self.signature
         return {'slot': self.vm.get_clock().slot, 'err': None}
+
+    def simulation_reply(self, params):
+        tx = VersionedTransaction.from_bytes(base64.b64decode(params[0]))
+        t, = self.plans
+        keys = [t.mint, t.src, t.dst]
+        encoding = params[1]['accounts']['encoding']
+        assert encoding in ('base64', 'jsonParsed') and encoding not in self.simulated
+        assert params[1] == {'encoding': 'base64', 'innerInstructions': True, 'commitment': 'confirmed',
+                             'accounts': {'encoding': encoding, 'addresses': list(map(str, keys))}}
+        before = {a: self.vm.get_account(a) for a in keys}
+        sim = self.vm.simulate_transaction(tx)
+        assert not isinstance(sim, FailedTransactionMetadata)
+        assert before == {a: self.vm.get_account(a) for a in keys}
+        post = before | dict(sim.post_accounts())  # The read-only mint is absent from the write set.
+        self.simulated[encoding] = (tx, post)
+        accounts = [self.account(a, post[a], encoding) for a in keys]
+        reply = {'result': {'value': {'accounts': accounts, **self.balances(tx, sim, before, post)}}}
+        self.responses[encoding] = deepcopy(reply)
+        return reply
+
+    def amount(self, units, decimals=2, ledger=False):
+        value = units / (10 ** decimals)
+        if not ledger:
+            if self.action in ('active', 'future'):
+                value *= 3 if self.action == 'active' else 2
+            if self.action == 'interest' and self.vm.get_clock().epoch:
+                # Exercise a full year of elapsed time in the second fixture.
+                from math import exp
+                value *= exp(0.05)
+        text = f'{value:.{decimals}f}'.rstrip('0').rstrip('.')
+        return dict(amount=str(units), decimals=decimals,
+                    uiAmount=None if ledger and not units else float(text), uiAmountString=text)
+
+    def account(self, key, acct, encoding='jsonParsed'):
+        """Use VM bytes for the account state and model only the RPC conversion."""
+        t, = self.plans
+        raw = acct.data
+        result = dict(lamports=acct.lamports, space=len(raw), owner=str(acct.owner))
+        if encoding == 'base64':
+            return dict(result, data=[base64.b64encode(raw).decode(), encoding])
+        extensions = []
+        if key in (t.mint, t.other):
+            mint = Mint.from_bytes(raw[:82])
+            kind, info = 'mint', dict(supply=str(mint.supply), decimals=mint.decimals)
+            if self.action == 'group':
+                extensions = [dict(extension='groupPointer', state=dict(authority=str(t.owner), groupAddress=str(t.recipient))),
+                              dict(extension='permanentDelegate', state=dict(delegate=str(t.delegate)))]
+            if self.action == 'nontransferable':
+                extensions = [dict(extension='nonTransferable')]
+            if self.action.startswith('interest'):
+                now = self.vm.get_clock().unix_timestamp
+                state = dict(initializationTimestamp=now, lastUpdateTimestamp=now, rateAuthority=str(t.owner),
+                             currentRate=t.rate, preUpdateAverageRate=t.rate)
+                extensions = [dict(extension='interestBearingConfig', state=state)]
+            if t.scaled:
+                future = self.action == 'future'
+                state = dict(authority=str(t.owner), multiplier='2' if future else '3', newMultiplier='3',
+                             newMultiplierEffectiveTimestamp=4102444800 if future else 0)
+                extensions = [dict(extension='scaledUiAmountConfig', state=state)]
+            if t.fee:
+                epoch = self.vm.get_clock().epoch
+                state = dict(olderTransferFee=dict(epoch=epoch), newerTransferFee=dict(epoch=epoch))
+                extensions = [dict(extension='transferFeeConfig', state=state)]
+        else:
+            account = TokenAccount.from_bytes(raw[:165])
+            decimals = 3 if account.mint == t.other else 2
+            kind, info = 'account', dict(owner=str(account.owner), mint=str(account.mint),
+                                         tokenAmount=self.amount(account.amount, decimals))
+            if account.delegate:
+                info.update(delegate=str(account.delegate), delegatedAmount=self.amount(account.delegated_amount))
+            if self.action == 'nontransferable':
+                extensions = [dict(extension='immutableOwner'), dict(extension='nonTransferableAccount')]
+            if t.fee:
+                if key == t.dst and self.action == 'simulation':
+                    extensions.append(dict(extension='immutableOwner'))
+                extensions.append(dict(extension='transferFeeAmount',
+                                       state=dict(withheldAmount=int.from_bytes(raw[-8:], 'little'))))
+        if extensions:
+            info['extensions'] = extensions[::-1] if self.vm.get_clock().epoch else extensions
+        return dict(result, data=dict(parsed=dict(type=kind, info=info), space=len(raw), program='spl-token-2022'))
+
+    def balances(self, tx, sim, before, after):
+        t, = self.plans
+
+        def entries(snapshot):
+            rows = []
+            for a in (t.src, t.dst):
+                if a not in tx.message.account_keys or a not in snapshot or snapshot[a].owner != p.T22:
+                    continue
+                account = TokenAccount.from_bytes(snapshot[a].data[:165])
+                mint = Mint.from_bytes(snapshot[account.mint].data[:82])
+                rows.append(dict(accountIndex=tx.message.account_keys.index(a), owner=str(account.owner),
+                                 programId=str(p.T22), mint=str(account.mint),
+                                 uiTokenAmount=self.amount(account.amount, mint.decimals, ledger=True)))
+            return sorted(rows, key=lambda row: row['accountIndex'])
+
+        groups = []
+        for i, group in enumerate(sim.meta().inner_instructions()):
+            if group:
+                ops = [wire(tx.message, nested.instruction()) for nested in group]
+                assert ops == t.inner
+                types = ['getAccountDataSize', 'allocate', 'assign', 'initializeImmutableOwner', 'initializeAccount3']
+                groups.append(dict(index=i, instructions=[dict(programId=str(op[0]), parsed=dict(type=kind))
+                                                          for op, kind in zip(ops, types)]))
+        return dict(preTokenBalances=entries(before), postTokenBalances=entries(after), innerInstructions=groups)
+
+    def new_views(self, action, options, tx, before, sim):
+        t, = self.plans
+        addresses = options['look']
+        after = {a: self.vm.get_account(a) for a in addresses}
+        meta = self.balances(tx, sim, dict(zip(addresses, before)), after)
+        sig = str(tx.signatures[0])
+        out = {'account ' + str(a)[:8]: self.account(a, v, 'base64') for a, v in after.items()}
+        parsed = {str(a): self.account(a, v) for a, v in after.items()}
+        config = dict(commitment='confirmed', encoding='jsonParsed')
+        expected = {}
+        clocks = []
+
+        def expect(method, params, result):
+            key = (method, json.dumps(params, sort_keys=True))
+            assert key not in expected
+            expected[key] = deepcopy(result)
+
+        expect('getTransaction', [sig, {**config, 'maxSupportedTransactionVersion': 0}],
+               dict(transaction=dict(message={}), meta=meta))
+        for key, acct in parsed.items():
+            expect('getAccountInfo', [key, config], dict(value=acct))
+        if action == 'interest':
+            clock = self.vm.get_clock()
+            if clock.epoch:
+                clock.unix_timestamp += 31556736
+            clocks = [base64.b64encode(bytes(clock)).decode()] * 2
+        if action in SCANS:
+            confirmed = dict(commitment='confirmed')
+            mint = str(t.mint)
+            keys = sorted(map(str, [t.src, t.dst]), reverse=bool(self.vm.get_clock().epoch))
+            rows = [dict(pubkey=k, account=parsed[k]) for k in keys]
+            largest = []
+            for k in keys:
+                amount = parsed[k]['data']['parsed']['info']['tokenAmount']
+                expect('getTokenAccountBalance', [k, confirmed], dict(value=amount))
+                largest.append(dict(address=k, **amount))
+            supply = Mint.from_bytes(after[t.mint].data[:82]).supply
+            expect('getTokenSupply', [mint, confirmed], dict(value=self.amount(supply)))
+            expect('getTokenLargestAccounts', [mint, confirmed], dict(value=largest))
+            expect('getMultipleAccounts', [sorted(parsed), config], dict(value=[parsed[k] for k in sorted(parsed)]))
+            filters = [{'dataSize': len(after[t.src].data)}, {'memcmp': {'offset': 0, 'bytes': mint}}]
+            expect('getProgramAccounts', [str(p.T22), {**config, 'filters': filters}], rows)
+            for method, who in [('getTokenAccountsByOwner', t.owner), ('getTokenAccountsByDelegate', t.delegate)]:
+                for selector in [dict(mint=mint), dict(programId=str(p.T22))]:
+                    expect(method, [str(who), selector, config], dict(value=rows))
+
+        def reply(method, params):
+            if method == 'getAccountInfo' and params[0] == str(p.CLOCK):
+                assert params[1] == dict(commitment='confirmed', encoding='base64')
+                return {'result': {'value': {'data': [clocks.pop(), 'base64']}}}
+            return {'result': expected.pop((method, json.dumps(params, sort_keys=True)))}
+
+        options['observe'](p.Side(SimpleNamespace(rpc=reply)), sig, out)
+        assert not expected and not clocks and out['parsed']['meta'] == meta
+        for a in addresses:
+            for prefix in ('account ', 'parsed '):
+                assert out[prefix + str(a)[:8]]['aboveRent'] == 0
+        if action in SCANS:
+            orders = [k for k in out if k.startswith('order ')]
+            assert len(orders) == 6
+            assert all(out[order] == keys for order in orders)
+            multiple = out['getMultipleAccounts']['result']['value']
+            assert multiple == [out['parsed ' + k[:8]] for k in sorted(parsed)]
+            assert out['getTokenSupply']['result']['value']['amount'] == str(supply)
+            for index, k in enumerate(sorted(keys)):
+                account = out['parsed ' + k[:8]]
+                assert account['data']['parsed']['info']['delegatedAmount']['amount'] == '400'
+                amount = account['data']['parsed']['info']['tokenAmount']
+                assert amount['decimals'] == 2 and isinstance(amount['amount'], str)
+                assert out['getTokenAccountBalance ' + k]['result']['value'] == amount
+                for order in orders:
+                    result = out[order[6:]]['result']
+                    rows = result if isinstance(result, list) else result['value']
+                    assert len(rows) == 2
+                    row = rows[index]
+                    if 'address' in row:
+                        assert row == dict(address=k, **amount)
+                    else:
+                        assert row == dict(pubkey=k, account=account)
+            if action == 'interest':
+                assert out['getTokenSupply']['result']['value']['uiAmount'] == '<accrued number>'
+        if action == 'reuse':
+            pre, = meta['preTokenBalances']
+            post, = meta['postTokenBalances']
+            assert pre['accountIndex'] == post['accountIndex'] == tx.message.account_keys.index(t.src)
+            assert (pre['mint'], pre['owner'], pre['uiTokenAmount']) == (str(t.mint), str(t.owner), self.amount(12345))
+            assert (post['mint'], post['owner'], post['uiTokenAmount']) == (str(t.other), str(t.recipient), self.amount(789, 3))
+        if action == 'simulation':
+            assert set(self.simulated) == {'jsonParsed', 'base64'}
+            for encoding, (signed, snapshot) in self.simulated.items():
+                assert signed == tx and all(snapshot[k] == after[k] for k in after)
+                value = out['simulate ' + encoding]['result']['value']
+                assert all(value[k] == v for k, v in meta.items())
+                assert len(value['innerInstructions'][0]['instructions']) == 5
+                prefix = 'account ' if encoding == 'base64' else 'parsed '
+                assert value['accounts'] == [out[prefix + str(k)[:8]] for k in addresses]
+            assert {tx.message.account_keys[v['accountIndex']]: v['uiTokenAmount']['amount']
+                    for v in meta['postTokenBalances']} == {t.src: '11344', t.dst: '975'}
+            if self.vm.get_clock().epoch == 0:
+                check_new(tx, t, self.responses, after)
+        return p.tidy(out, {}, {})
 
     def check_views(self, options, tx):
         """Exercise the observer with real account bytes and synthetic parsed RPC fields."""
@@ -351,6 +625,8 @@ class Offline:
         tx, options = p.CASES[name](side, self.payer)
         assert not self.pending and callable(options['observe'])
         addresses = [a for t in self.plans for a in ([t.mint, t.src, t.dst] if t.has_dst else [t.mint, t.src])]
+        if action == 'reuse':
+            addresses.insert(1, self.plans[0].other)
         assert options['look'] == addresses
         self.check_wire(tx, [ix for t in self.plans for ix in t.test])
         for t in self.plans:
@@ -372,14 +648,50 @@ class Offline:
         inner = [[wire(tx.message, i.instruction()) for i in group] for group in meta.inner_instructions()]
         if action == 'mint':
             assert inner == [self.plans[0].inner, [], self.plans[1].inner, []]
-        elif action == 'wrong_fee':
+        elif action in ('wrong_fee', 'simulation'):
             assert inner == [self.plans[0].inner, []], inner
         else:
             assert not any(inner)
         for t in self.plans:
             t.state(vm, action, True)
         keys = [a for t in self.plans for a in (t.mint, t.src, t.dst, t.delegate, t.refund, t.recipient)]
-        return self.count, sum(map(len, inner)), meta.logs(), inner, keys, self.check_views(options, tx)
+        if action == 'reuse':
+            keys.append(self.plans[0].other)
+        views = self.new_views(action, options, tx, before, sim) if action in VIEWS else self.check_views(options, tx)
+        return self.count, sum(map(len, inner)), meta.logs(), inner, keys, views
+
+
+def check_new(tx, plan, responses, after):
+    """Change one raw RPC leaf at a time, then run the production normalization and classifier."""
+    reserves = {a: after[a].lamports for a in (plan.mint, plan.src, plan.dst)}
+    fixture = SimpleNamespace(reserves=reserves, epochs={plan.mint: 0})
+
+    def observe(replies):
+        def rpc(method, params):
+            assert method == 'simulateTransaction'
+            return replies[params[1]['accounts']['encoding']]
+        result = p.tk_simulations(p.Side(SimpleNamespace(rpc=rpc)), tx, fixture)
+        return p.tidy(result, {}, {})
+
+    baseline = observe(deepcopy(responses))
+    assert not list(p.diff(baseline, observe(deepcopy(responses))))
+    for field in ('amount', 'withheldAmount', 'type'):
+        changed = deepcopy(responses)
+        value = changed['jsonParsed']['result']['value']
+        if field == 'amount':
+            value['postTokenBalances'][0]['uiTokenAmount'][field] = '999'
+        elif field == 'withheldAmount':
+            extensions = value['accounts'][2]['data']['parsed']['info']['extensions']
+            fee = next(e for e in extensions if e['extension'] == 'transferFeeAmount')
+            assert fee['state'][field] == 26
+            fee['state'][field] = '26'  # Same digits, wrong JSON type.
+        else:
+            value['innerInstructions'][0]['instructions'][1]['parsed'][field] = 'assign'
+        mutated = observe(changed)
+        for left, right in [(mutated, baseline), (baseline, mutated)]:
+            diff, = p.diff(left, right)
+            assert diff[0].endswith('.' + field) and field not in p.KNOWN
+            assert p.number('tokens_simulation', diff) is None, diff
 
 
 def check(name):
@@ -388,7 +700,12 @@ def check(name):
     action = action.removeprefix('22_')
     first = Offline(name, action, programs, 0).run(name, action)
     second = Offline(name, action, programs, 7).run(name, action)
-    assert first == second, name
+    if action in SCANS:
+        differences = list(p.diff(first[-1], second[-1]))
+        assert len(differences) == 12 and all(path.startswith('order ') for path, _, _ in differences), differences
+        assert first[:-1] == second[:-1]
+    else:
+        assert first == second, name
     return first
 
 
@@ -409,6 +726,7 @@ def main():
             error = failure(action)
             failed += int(error is not None)
             print(f'{name}:', f'InstructionError({error.index}, Custom({ERRORS[action]}))' if error else 'success')
+    print('Self-check: NEW on either side for amount, withheldAmount type and inner instruction type (6/6).')
     print(f'{len(names)} cases, {len(names) - failed} successful, {failed} expected failures, two rent and epoch settings.')
     print(f'Per setting: {outer} setup and test instructions, {inner} inner instructions. All checks passed.')
 

@@ -1,4 +1,8 @@
 # Loaded by cases.py. Amounts are in base units, with two decimals.
+TOKEN_RATES = {'interest_zero': 0, 'interest': 500}
+TOKEN_SCANS = {'reads', 'reads_zero', 'future', 'active', *TOKEN_RATES}
+
+
 def tokens_setup(s, ixs, signers):
     """Check both admission and execution before using the accounts."""
     tx = s.sign(ixs, signers)
@@ -101,13 +105,27 @@ class TokenAccounts:
             signers.append(k)
             return a
 
-        fee = program == T22 and action in ('mint', 'close_full', 'decimals', 'fee', 'wrong_fee', 'withdraw')
+        fee = program == T22 and action in ('mint', 'close_full', 'decimals', 'fee', 'wrong_fee', 'withdraw', 'reads', 'reads_zero')
         frozen = action in ('default_frozen', 'default_thaw')
-        permanent = program == T22 and action in ('permanent', 'wrong_mint')
-        scaled = program == T22 and action in ('scaled', 'over')
+        permanent = program == T22 and action in ('permanent', 'wrong_mint', 'group')
+        scaled = program == T22 and action in ('scaled', 'over', 'future', 'active')
+        scans = action in TOKEN_SCANS
         # Extended mints have 165 bytes before the account type, then a four-byte TLV header.
         size = 278 if fee else 171 if frozen else 202 if permanent else 226 if scaled else 82
+        if action in TOKEN_RATES:
+            size = 222
+        if action == 'nontransferable':
+            size = 170
+        if action == 'group':
+            size = 270  # Group pointer and permanent delegate.
         self.mint = mint = allocate('mint', size)
+        if action == 'group':
+            ixs.append(I(T22, bytes([40, 0]) + bytes(owner) + bytes(mint), [tk_write(mint)]))
+        if action == 'nontransferable':
+            ixs.append(I(T22, u8(32), [tk_write(mint)]))
+        if action in TOKEN_RATES:
+            data = bytes([33, 0]) + bytes(owner) + struct.pack('<h', TOKEN_RATES[action])
+            ixs.append(I(T22, data, [tk_write(mint)]))
         if permanent:
             ixs.append(I(program, u8(35) + bytes(self.delegate.pubkey()), [tk_write(mint)]))
         if scaled:
@@ -122,8 +140,15 @@ class TokenAccounts:
         data = bytes([20, 2]) + bytes(owner) + b'\x01' + bytes(owner)
         ixs.append(I(program, data, [tk_write(mint)]))
 
+        if action == 'reuse':
+            self.other = allocate('other', 82)
+            ixs.append(I(T22, bytes([20, 3]) + bytes(owner) + u8(0), [tk_write(self.other)]))
+            self.source_key = new('source')
+
         def account(role, who, size):
             a = allocate(role, size)
+            if action == 'nontransferable':
+                ixs.append(I(T22, u8(22), [tk_write(a)]))
             ixs.append(I(program, u8(18) + bytes(who), [tk_write(a), tk_read(mint)]))
             return a
 
@@ -138,13 +163,16 @@ class TokenAccounts:
         if action == 'mint':
             self.src = prefund(owner)
         else:
-            self.src = account('source', owner, 178 if fee else 165)
+            self.src = account('source', owner, 178 if fee else 174 if action == 'nontransferable' else 165)
             if frozen:
                 ixs.append(self.freeze(self.src, thaw=True))
             ixs.append(self.issue(owner, 12345))
             if action == 'wrong_fee':
                 self.dst = prefund(self.recipient.pubkey())
-            elif action not in ('wrong_mint', 'close_full', 'close_empty'):
+            elif scans:
+                self.scan_size = 178 if fee else 165
+                self.dst = account('destination', owner, self.scan_size)
+            elif action not in ('wrong_mint', 'close_full', 'close_empty', 'group', 'nontransferable', 'reuse'):
                 required = action in ('memo', 'no_memo')
                 size = 178 if fee else 171 if required else 165
                 self.dst = account('destination', self.recipient.pubkey(), size)
@@ -178,8 +206,8 @@ class TokenAccounts:
     def freeze(self, a, thaw=False):
         return I(self.program, u8(11 if thaw else 10), [tk_write(a), tk_read(self.mint), tk_sign(self.owner)])
 
-    def approve(self):
-        return I(self.program, u8(4) + u64(400), [tk_write(self.src), tk_read(self.delegate.pubkey()), tk_sign(self.owner)])
+    def approve(self, account=None):
+        return I(self.program, u8(4) + u64(400), [tk_write(account or self.src), tk_read(self.delegate.pubkey()), tk_sign(self.owner)])
 
     def move(self, amount=301, decimals=2, signer=None):
         return I(self.program, u8(12) + u64(amount) + u8(decimals),
@@ -394,3 +422,229 @@ def tokens_permanent(s, me):
 def tokens_scaled(s, me):
     """Change the multiplier to three, approve 400 base units and transfer 301 as the owner."""
     return tokens_test(s, me, 'scaled', T22)
+
+
+def tk_account(account, rent, epoch=None):
+    if not isinstance(account, dict):
+        return
+    if rent is not None and type(account.get('lamports')) is int:
+        account['aboveRent'] = account.pop('lamports') - rent
+    data = account.get('data')
+    if epoch is not None:
+        tokens_fee_epochs(data, epoch)
+    if isinstance(data, dict) and isinstance(data.get('parsed'), dict):
+        info = data['parsed'].get('info')
+        extensions = info.get('extensions') if isinstance(info, dict) else None
+        if isinstance(extensions, list):
+            extensions.sort(key=lambda e: json.dumps(e, sort_keys=True))
+
+
+def tk_scans(s, t, out):
+    """Preserve wire order separately. Positional replies follow a sorted request."""
+    config = {'commitment': 'confirmed'}
+    parsed = {**config, 'encoding': 'jsonParsed'}
+    mint = str(t.mint)
+    rents = {str(a): n for a, n in t.reserves.items()}
+    for a in (t.src, t.dst):
+        out['getTokenAccountBalance ' + str(a)] = rpc(s.name, 'getTokenAccountBalance', [str(a), config])
+    out['getTokenSupply'] = rpc(s.name, 'getTokenSupply', [mint, config])
+    addresses = sorted(rents)
+    result = out['getMultipleAccounts'] = rpc(s.name, 'getMultipleAccounts', [addresses, parsed])
+    values = (result.get('result') or {}).get('value')
+    if isinstance(values, list):
+        for addr, account in zip(addresses, values):
+            tk_account(account, rents[addr], t.epochs.get(t.mint) if addr == mint else None)
+
+    def scan(method, params, suffix=''):
+        label = method + suffix
+        reply = out[label] = rpc(s.name, method, params)
+        rows = reply.get('result')
+        if isinstance(rows, dict):
+            rows = rows.get('value')
+        field = 'address' if method == 'getTokenLargestAccounts' else 'pubkey'
+        if isinstance(rows, list) and all(isinstance(r, dict) and isinstance(r.get(field), str) for r in rows):
+            out['order ' + label] = [r[field] for r in rows]
+            rows.sort(key=lambda r: r[field])
+            for row in rows:
+                tk_account(row.get('account'), rents.get(row[field]))
+
+    for role, address in [('Owner', t.owner), ('Delegate', t.delegate.pubkey())]:
+        for field, value in [('mint', mint), ('programId', str(T22))]:
+            scan('getTokenAccountsBy' + role, [str(address), {field: value}, parsed], ' ' + field)
+    filters = [{'dataSize': t.scan_size}, {'memcmp': {'offset': 0, 'bytes': mint}}]
+    scan('getProgramAccounts', [str(T22), {**parsed, 'filters': filters}])
+    scan('getTokenLargestAccounts', [mint, config])
+
+
+def tk_clock(s):
+    clock = rpc(s.name, 'getAccountInfo', [str(CLOCK), {'encoding': 'base64', 'commitment': 'confirmed'}])
+    return struct.unpack_from('<q', base64.b64decode(clock['result']['value']['data'][0]), 32)[0]
+
+
+def tk_interest(s, t, out, rate, first):
+    """Use the raw mint as the time origin. Only account reads accrue interest."""
+    import math
+    account = out['account ' + str(t.mint)[:8]]
+    data = account.get('data') if isinstance(account, dict) else None
+    if not isinstance(data, list) or len(data) != 2 or data[1] != 'base64':
+        return
+    raw = bytearray(base64.b64decode(data[0]))
+    if len(raw) != 222 or raw[166:170] != struct.pack('<HH', 10, 52):
+        return
+    start, average, last = struct.unpack_from('<qhq', raw, 202)
+    struct.pack_into('<qhq', raw, 202, 0, average, last - start)
+    data[0] = base64.b64encode(raw).decode()
+    if rate:
+        # The mint has no rate updates. Bound every read by two confirmed chain clocks.
+        low, high = [math.exp(rate / 10000 * (ts - start) / 31556736) for ts in (first, tk_clock(s))]
+
+    def visit(x):
+        if isinstance(x, list):
+            for item in x:
+                visit(item)
+        if not isinstance(x, dict):
+            return
+        if x.get('extension') == 'interestBearingConfig' and isinstance(x.get('state'), dict):
+            for k in ('initializationTimestamp', 'lastUpdateTimestamp'):
+                if type(x['state'].get(k)) is int:
+                    x['state'][k] -= start
+        # Keep the raw amount, precision, nulls, missing keys and wrong types visible.
+        # A positive rate can only increase the display between setup and the last read.
+        amount = x.get('amount')
+        if rate and isinstance(amount, str) and amount.isdecimal() and x.get('decimals') == 2:
+            base = int(amount) / 100
+            n, text = x.get('uiAmount'), x.get('uiAmountString')
+            if (type(n) in (int, float) and isinstance(text, str) and base > 0
+                    and round(base * low, 2) <= n <= round(base * high, 2)
+                    and n == round(n, 2) and text == f'{n:.2f}'.rstrip('0').rstrip('.')):
+                x['uiAmount'], x['uiAmountString'] = '<accrued number>', '<accrued string>'
+        for item in x.values():
+            visit(item)
+
+    for label, value in out.items():
+        if label.startswith(('parsed ', 'get')):
+            visit(value)
+
+
+def tk_simulations(s, tx, t):
+    """Both simulations must see the original, still uninitialized ATA."""
+    replies = {}
+    addresses = list(t.reserves)
+    for encoding in ('jsonParsed', 'base64'):
+        config = {'encoding': 'base64', 'commitment': 'confirmed', 'innerInstructions': True,
+                  'accounts': {'encoding': encoding, 'addresses': list(map(str, addresses))}}
+        reply = rpc(s.name, 'simulateTransaction', [enc(tx), config])
+        replies['simulate ' + encoding] = reply
+        value = (reply.get('result') or {}).get('value')
+        if isinstance(value, dict) and isinstance(value.get('accounts'), list):
+            for a, account in zip(addresses, value['accounts']):
+                tk_account(account, t.reserves[a], t.epochs.get(a))
+    return replies
+
+
+def tk_views(s, me, action):
+    # The fee simulation shares the prefunded, uninitialized ATA setup of wrong_fee.
+    t = TokenAccounts(s, me, T22, 'wrong_fee' if action == 'simulation' else action)
+    m, owner = t.mint, t.owner
+    signers = [me]
+    if action in TOKEN_SCANS:
+        ixs = []
+        if action in ('future', 'active'):
+            when = 4102444800 if action == 'future' else 0
+            data = bytes([43, 1]) + struct.pack('<dq', 3, when)
+            ixs.append(I(T22, data, [tk_write(m), tk_sign(owner)]))
+        if action == 'reads_zero':
+            ixs.append(t.burn(12345))
+        elif action != 'reads':
+            ixs.append(t.move())
+        ixs.extend([t.approve(), t.approve(t.dst)])
+    elif action == 'simulation':
+        ixs = [t.ata(t.dst, t.recipient.pubkey()), t.pay_fee(26)]
+    elif action == 'group':
+        ixs = [I(T22, bytes([40, 1]) + bytes(t.recipient.pubkey()), [tk_write(m), tk_sign(owner)])]
+    elif action == 'nontransferable':
+        ixs = [t.issue(owner, 100)]
+    elif action == 'reuse':
+        a = t.src
+        signers.append(t.source_key)
+        ixs = [t.burn(12345), I(T22, u8(9), [tk_write(a), tk_write(owner), tk_sign(owner)]),
+               create(owner, a, t.reserves[a], 165, T22),
+               I(T22, u8(18) + bytes(t.recipient.pubkey()), [tk_write(a), tk_read(t.other)]),
+               I(T22, u8(7) + u64(789), [tk_write(t.other), tk_write(a), tk_sign(owner)])]
+    else:
+        raise ValueError(action)
+    tx = s.sign(ixs, signers)
+    simulations = tk_simulations(s, tx, t) if action == 'simulation' else {}
+
+    def observe(side, sig, out):
+        first = tk_clock(side) if TOKEN_RATES.get(action) else None
+        tokens_observer(t.reserves, t.epochs)(side, sig, out)
+        for a in t.reserves:
+            tk_account(out['parsed ' + str(a)[:8]], None)
+        out.update(simulations)
+        if action in TOKEN_SCANS:
+            tk_scans(side, t, out)
+        if action in TOKEN_RATES:
+            tk_interest(side, t, out, TOKEN_RATES[action], first)
+
+    return tx, {'look': list(t.reserves), 'observe': observe}
+
+
+@case
+def tokens_reads(s, me):
+    """Read two delegated accounts with the same owner, one funded and one empty."""
+    return tk_views(s, me, 'reads')
+
+
+@case
+def tokens_reads_zero(s, me):
+    """Repeat the scans after burning the entire supply."""
+    return tk_views(s, me, 'reads_zero')
+
+
+@case
+def tokens_future(s, me):
+    """Schedule a multiplier of three for 2100 while two remains active."""
+    return tk_views(s, me, 'future')
+
+
+@case
+def tokens_active(s, me):
+    """Read the same balances with a multiplier of three already active."""
+    return tk_views(s, me, 'active')
+
+
+@case
+def tokens_interest_zero(s, me):
+    """Read a zero-rate interest-bearing mint and both allowances."""
+    return tk_views(s, me, 'interest_zero')
+
+
+@case
+def tokens_interest(s, me):
+    """Bound the displayed amounts of a 500 bp mint using the chain clock."""
+    return tk_views(s, me, 'interest')
+
+
+@case
+def tokens_simulation(s, me):
+    """Simulate ATA creation and a fee transfer with parsed and binary account returns."""
+    return tk_views(s, me, 'simulation')
+
+
+@case
+def tokens_group(s, me):
+    """Redirect a group pointer on a mint with a permanent delegate."""
+    return tk_views(s, me, 'group')
+
+
+@case
+def tokens_nontransferable(s, me):
+    """Mint to an immutable account for a non-transferable token."""
+    return tk_views(s, me, 'nontransferable')
+
+
+@case
+def tokens_reuse(s, me):
+    """Close and recreate one address under another mint, owner and precision."""
+    return tk_views(s, me, 'reuse')
