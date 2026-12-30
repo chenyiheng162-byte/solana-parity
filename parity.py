@@ -226,7 +226,7 @@ def observe_tx(s, tx, opts):
         account = (v.get('result') or v).get('value') if 'result' in v else v
         if account and 'error' not in account and 'account_view' in opts:
             account = opts['account_view'](a, account)
-        out['account ' + str(a)[:8]] = account
+        out['account ' + str(a)[:12]] = account  # Eight letters are the same for several sysvars.
     return tidy(out, names, rents(side))
 
 
