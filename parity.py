@@ -22,6 +22,7 @@ from solders.signature import Signature
 from solders.transaction import VersionedTransaction as T
 
 SIDES = {'agave': 18899, 'surfpool': 28899}
+PATIENCE = 120  # How many quarters of a second to wait for a transaction.
 SYS = P.from_string('11111111111111111111111111111111')
 CB = P.from_string('ComputeBudget111111111111111111111111111111')
 MEMO = P.from_string('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr')
@@ -117,7 +118,7 @@ class Side:
         self.wait(sig)
 
     def wait(self, sig):
-        for _ in range(120):
+        for _ in range(PATIENCE):
             v = rpc(self.name, 'getSignatureStatuses', [[sig]]).get('result', {}).get('value', [None])[0]
             if v and v.get('confirmationStatus') in ('confirmed', 'finalized'):
                 return v
@@ -294,4 +295,5 @@ def main():
         json.dump(everything, open(file, 'w'), indent=1)
 
 
-main()
+if __name__ == '__main__':
+    main()
