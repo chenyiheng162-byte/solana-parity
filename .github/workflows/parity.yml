@@ -3,20 +3,30 @@ on: {push: , workflow_dispatch: }
 permissions: {contents: read}
 jobs:
   compare:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy: {fail-fast: false, matrix: {part: [a, b]}}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: run the token cases twice on separate machines
-        env: {PART: "${{ matrix.part }}"}
+      - uses: actions/checkout@v4
+        with: {repository: solana-foundation/surfpool, ref: 48bc0f40e9b5d3e4b5956de7d8ea0fbd3720888a, path: sp, persist-credentials: false}
+      - name: build surfpool with the open encoding change merged
+        working-directory: sp
+        env: {CARGO_PROFILE_RELEASE_LTO: "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16", CARGO_PROFILE_RELEASE_DEBUG: "0"}
         run: |
-          mkdir -p res && chmod 777 res; rc=0
-          docker build -q -t solana-parity:1 . > /dev/null
-          ./run.sh --all $(sed -n 's/^def \(tokens_[^(]*\)(s, me):$/\1/p' cases_tokens.py) > res/$PART.txt 2> res/$PART.err || rc=$?; cp out/last.json res/$PART.json
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          sudo apt-get update -qq && sudo apt-get install -y -qq libudev-dev libssl-dev pkg-config protobuf-compiler libclang-dev
+          git log -1 --format=%H; cargo build --release --locked -p surfpool-cli 2>&1 | tail -15; ls -la target/release/surfpool
+      - name: run
+        run: |
+          mkdir -p res ctx && chmod 777 res; rc=0
+          docker build -q -t base:1 . > /dev/null
+          cp sp/target/release/surfpool ctx/surfpool
+          printf 'FROM base:1\nCOPY --chmod=755 surfpool /surf/surfpool\n' > ctx/Dockerfile
+          docker build -q -t solana-parity:1 ctx
+          ./run.sh --all tokens_mint tokens_simulation tokens_reads tokens_reads_zero > res/fixed.txt 2> res/fixed.err || rc=$?; cp out/last.json res/fixed.json
           tar czf res.tgz res
           openssl cms -encrypt -binary -aes256 -in res.tgz -outform DER -out res.cms out-cert.pem
           tail -qn1 res/*.txt; exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: "res-${{ matrix.part }}", path: res.cms}
+        with: {name: res-fixed, path: res.cms}
